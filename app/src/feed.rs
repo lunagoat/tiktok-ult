@@ -332,6 +332,25 @@ impl FeedView {
     }
 }
 
+/// Push a full-screen swipeable feed of `items` (starting at `index`) onto
+/// the navigation stack. `loader`, if given, continues the list.
+pub fn push_feed(ctx: &Rc<Ctx>, title: &str, items: Vec<Item>, index: usize, loader: Option<Loader>) {
+    let feed = FeedView::new(ctx);
+    feed.set_items(items, index, loader);
+    let ov = gtk::Overlay::new();
+    ov.set_child(Some(feed.widget()));
+    let back = icons::button("back", WHITE, 24, "Back (Esc)");
+    back.add_css_class("ttu-shadow");
+    back.set_halign(gtk::Align::Start);
+    back.set_valign(gtk::Align::Start);
+    back.set_margin_start(8);
+    back.set_margin_top(8);
+    let c = ctx.clone();
+    back.connect_clicked(move |_| c.pop());
+    ov.add_overlay(&back);
+    ctx.push(title, &ov);
+}
+
 enum Status {
     Hidden,
     Loading,

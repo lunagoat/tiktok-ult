@@ -12,6 +12,7 @@ mod bridge;
 mod comments;
 mod ctx;
 mod feed;
+mod grid;
 mod icons;
 mod images;
 mod inbox;

@@ -181,7 +181,7 @@
   // the server embedded for hydration.
   const pagedata = async (id, path) => {
     try {
-      const r = await nativeFetch(String(new URL(path, location.origin)), { credentials: 'include' });
+      const r = await nativeFetch.call(window, String(new URL(path, location.origin)), { credentials: 'include' });
       const html = await r.text();
       const m = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
       let body = '';

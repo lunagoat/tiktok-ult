@@ -58,3 +58,7 @@ button.ttu-tab:hover { background: rgba(255,255,255,0.07); }
 button.ttu-tab.active { color: #fff; }
 button.ttu-tab image { opacity: 0.55; }
 button.ttu-tab.active image { opacity: 1; }
+
+.ttu-grid { background: #000; }
+.ttu-grid flowboxchild { padding: 0; border-radius: 0; }
+.ttu-thumb { background: #161616; }
