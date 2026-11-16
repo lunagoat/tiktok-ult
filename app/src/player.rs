@@ -93,6 +93,19 @@ impl Player {
             None
         });
 
+        if std::env::var_os("TTU_DEBUG").is_some() {
+            playbin.connect("element-setup", false, |args| {
+                if let Ok(e) = args[1].get::<gst::Element>() {
+                    if let Some(f) = e.factory() {
+                        if f.has_type(gst::ElementFactoryType::DECODER) {
+                            eprintln!("[player] decoder: {}", f.name());
+                        }
+                    }
+                }
+                None
+            });
+        }
+
         let inner = Rc::new(Inner {
             playbin,
             paintable,

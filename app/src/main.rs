@@ -456,6 +456,15 @@ fn build_ui(app: &adw::Application) {
         glib::timeout_add_local_once(std::time::Duration::from_secs(9), move || {
             let (kind, arg) = test.split_once(':').unwrap_or((test.as_str(), ""));
             match kind {
+                "swipe" => {
+                    let ctx = ctx.clone();
+                    glib::timeout_add_local(std::time::Duration::from_millis(2500), move || {
+                        if let Some(f) = ctx.active_feed.borrow().as_ref() {
+                            f.next();
+                        }
+                        glib::ControlFlow::Continue
+                    });
+                }
                 "live" => live::open(&ctx),
                 "profile" => profile::open_by_name(&ctx, arg),
                 "search" => search::open(&ctx, Some(arg)),

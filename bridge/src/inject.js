@@ -10,6 +10,18 @@
     try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {}
   };
 
+  // The page is only a signing/session host: never let it play (or keep
+  // buffering) its own videos. The login/messages UI does not need media.
+  try {
+    HTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
+    Object.defineProperty(HTMLMediaElement.prototype, 'autoplay', { set() {}, get() { return false; } });
+    setInterval(() => {
+      document.querySelectorAll('video,audio').forEach((m) => {
+        try { if (!m.paused) m.pause(); m.muted = true; m.preload = 'none'; } catch (e) {}
+      });
+    }, 3000);
+  } catch (e) {}
+
   const SIGN_PARAMS = ['X-Bogus', 'X-Gnarly', '_signature', 'msToken'];
   // Parameters that belong to one endpoint, never to the shared template.
   const COMMON_KEYS = [
