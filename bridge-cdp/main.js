@@ -105,14 +105,19 @@ async function startBrowser(show, url) {
   const portFile = path.join(dataDir, 'DevToolsActivePort');
   try { fs.unlinkSync(portFile); } catch (e) {}
   const args = [
-    `--user-data-dir=${dataDir}`, '--remote-debugging-port=0', '--no-first-run',
+    `--user-data-dir=${dataDir}`, '--no-first-run',
     '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble',
     '--password-store=basic',
   ];
   if (show) {
+    // The interactive window is a completely ordinary browser launch: no
+    // DevTools port and nothing injected. Sign-in providers (Google, and
+    // TikTok's own checks) refuse browsers that are under remote control.
+    // We simply wait for the user to close it.
     args.push('--window-size=480,820', `--app=${url || HOME}`);
   } else {
-    args.push('--ozone-platform=headless', '--window-size=1280,900', '--mute-audio', 'about:blank');
+    args.push('--remote-debugging-port=0', '--ozone-platform=headless', '--window-size=1280,900',
+      '--mute-audio', 'about:blank');
   }
   visible = show;
   child = spawn(exe, args, { stdio: ['ignore', 'ignore', process.env.TTU_DEBUG ? 'inherit' : 'ignore'] });
@@ -126,6 +131,11 @@ async function startBrowser(show, url) {
       restart(false, null).catch((e) => log(String(e)));
     }
   });
+  if (show) {
+    ws = null; session = null;
+    emit({ type: 'window', visible: true });
+    return;
+  }
 
   // Wait for the DevTools endpoint.
   let endpoint = null;
@@ -167,14 +177,17 @@ async function startBrowser(show, url) {
   await cdp('Runtime.addBinding', { name: '__ttuPost' });
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: PRELUDE + injectSrc });
   await cdp('Page.navigate', { url: url || HOME });
-  if (show) emit({ type: 'window', visible: true });
 }
 
 async function stopBrowser() {
   generation++;
   const c = child;
   child = null;
-  try { await Promise.race([cdp('Browser.close', {}, null), sleep(1500)]); } catch (e) {}
+  if (ws) {
+    try { await Promise.race([cdp('Browser.close', {}, null), sleep(1500)]); } catch (e) {}
+  } else if (c && c.exitCode === null) {
+    try { c.kill('SIGTERM'); } catch (e) {}
+  }
   try { ws && ws.close(); } catch (e) {}
   ws = null; session = null;
   if (c && c.exitCode === null) {
@@ -193,6 +206,12 @@ const evalJs = (expression) => cdp('Runtime.evaluate', { expression, awaitPromis
 let pendingUrl = null;
 async function handle(cmd) {
   const id = cmd.id === undefined ? null : cmd.id;
+  if (visible && ['call', 'pagedata', 'universal', 'cookies'].includes(cmd.cmd)) {
+    // No page to talk to while the interactive window owns the profile.
+    if (cmd.cmd === 'cookies') emit({ type: 'cookies', id, cookie: '', loggedIn: false, ua: '' });
+    else emit({ type: 'resp', id, status: 0, error: 'the TikTok window is open; close it to continue' });
+    return;
+  }
   switch (cmd.cmd) {
     case 'call':
       await evalJs(`window.__ttu&&window.__ttu.call(${JSON.stringify(id)},${JSON.stringify(cmd)})`);
@@ -216,14 +235,13 @@ async function handle(cmd) {
       await sleep(150);
       if (pendingUrl === cmd.url && !lookahead('show')) {
         pendingUrl = null;
-        await cdp('Page.navigate', { url: cmd.url }).catch(() => {});
+        if (!visible) await cdp('Page.navigate', { url: cmd.url }).catch(() => {});
       }
       break;
     case 'show': {
       const url = pendingUrl;
       pendingUrl = null;
-      if (visible) { if (url) await cdp('Page.navigate', { url }).catch(() => {}); }
-      else await restart(true, url);
+      if (!visible) await restart(true, url);
       break;
     }
     case 'hide':
@@ -231,6 +249,7 @@ async function handle(cmd) {
       break;
     case 'reset':
       pendingUrl = null;
+      if (visible) break;
       try {
         await cdp('Network.clearBrowserCookies');
         await Promise.race([cdp('Storage.clearDataForOrigin', { origin: 'https://www.tiktok.com', storageTypes: 'all' }), sleep(3000)]);
@@ -238,7 +257,7 @@ async function handle(cmd) {
       await cdp('Page.navigate', { url: HOME }).catch(() => {});
       break;
     case 'eval':
-      if (typeof cmd.js === 'string') await evalJs(cmd.js);
+      if (typeof cmd.js === 'string' && !visible) await evalJs(cmd.js);
       break;
     case 'quit':
       await shutdown();
