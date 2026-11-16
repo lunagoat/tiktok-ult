@@ -1,0 +1,150 @@
+//! Profile API calls: user detail and post lists (videos, liked, favourites).
+
+use serde_json::{json, Value};
+
+use crate::bridge::Bridge;
+use crate::model::{Author, Item, UserStats};
+
+/// Fetch creator profile header info from page hydration JSON.
+pub async fn profile_header(bridge: &Bridge, unique_id: &str) -> Result<(Author, UserStats), String> {
+    let clean = unique_id.trim_start_matches('@');
+    if clean.is_empty() {
+        return Err("invalid username".into());
+    }
+    let path = format!("/@{clean}");
+    let v = bridge.page_data(&path).await?;
+    let ud = v
+        .get("webapp.user-detail")
+        .ok_or_else(|| format!("{path}: missing user-detail"))?;
+    crate::api::check(ud)?;
+
+    let user_info = ud
+        .get("userInfo")
+        .filter(|x| x.is_object())
+        .ok_or_else(|| "User not found".to_string())?;
+
+    let user_val = user_info
+        .get("user")
+        .filter(|x| x.is_object())
+        .ok_or_else(|| "User not found".to_string())?;
+
+    let author = Author::from_json(user_val);
+
+    let null = Value::Null;
+    let st = user_info
+        .get("statsV2")
+        .filter(|x| x.is_object())
+        .or_else(|| user_info.get("stats"))
+        .unwrap_or(&null);
+    let stats = UserStats::from_json(st);
+
+    Ok((author, stats))
+}
+
+/// Fetch the logged-in user's Author info from /foryou page context.
+pub async fn own_user(bridge: &Bridge) -> Result<Author, String> {
+    let v = bridge.page_data("/foryou").await?;
+    let ac = v
+        .get("webapp.app-context")
+        .ok_or_else(|| "missing app-context".to_string())?;
+    let user = ac
+        .get("user")
+        .filter(|x| x.is_object())
+        .ok_or_else(|| "not logged in".to_string())?;
+    Ok(Author::from_json(user))
+}
+
+/// One page of a user's posted videos. Returns (items, next_cursor, has_more).
+pub async fn user_videos(
+    bridge: &Bridge,
+    sec_uid: &str,
+    cursor: &str,
+) -> Result<(Vec<Item>, String, bool), String> {
+    if sec_uid.is_empty() {
+        return Err("missing secUid".into());
+    }
+    let cursor_val: Value = match cursor.parse::<i64>() {
+        Ok(n) => json!(n),
+        Err(_) => json!(cursor),
+    };
+    let v = bridge
+        .get(
+            "/api/post/item_list/",
+            json!({
+                "secUid": sec_uid,
+                "count": 35,
+                "cursor": cursor_val,
+                "coverFormat": 2,
+                "post_item_list_request_type": 0,
+                "needPinnedItemIds": true,
+            }),
+        )
+        .await?;
+    crate::api::check(&v)?;
+    let items = Item::list_from(&v, "itemList");
+    let next = crate::model::s(&v, "cursor");
+    let has_more = crate::model::b(&v, "hasMore");
+    Ok((items, next, has_more))
+}
+
+/// One page of a user's liked videos. Returns (items, next_cursor, has_more).
+pub async fn user_liked(
+    bridge: &Bridge,
+    sec_uid: &str,
+    cursor: &str,
+) -> Result<(Vec<Item>, String, bool), String> {
+    if sec_uid.is_empty() {
+        return Err("missing secUid".into());
+    }
+    let cursor_val: Value = match cursor.parse::<i64>() {
+        Ok(n) => json!(n),
+        Err(_) => json!(cursor),
+    };
+    let v = bridge
+        .get(
+            "/api/favorite/item_list/",
+            json!({
+                "secUid": sec_uid,
+                "count": 30,
+                "cursor": cursor_val,
+                "coverFormat": 2,
+            }),
+        )
+        .await?;
+    crate::api::check(&v)?;
+    let items = Item::list_from(&v, "itemList");
+    let next = crate::model::s(&v, "cursor");
+    let has_more = crate::model::b(&v, "hasMore");
+    Ok((items, next, has_more))
+}
+
+/// One page of the user's favourite videos (own profile only). Returns (items, next_cursor, has_more).
+pub async fn user_favourites(
+    bridge: &Bridge,
+    sec_uid: &str,
+    cursor: &str,
+) -> Result<(Vec<Item>, String, bool), String> {
+    if sec_uid.is_empty() {
+        return Err("missing secUid".into());
+    }
+    let cursor_val: Value = match cursor.parse::<i64>() {
+        Ok(n) => json!(n),
+        Err(_) => json!(cursor),
+    };
+    let v = bridge
+        .get(
+            "/api/user/collect/item_list/",
+            json!({
+                "secUid": sec_uid,
+                "count": 30,
+                "cursor": cursor_val,
+                "coverFormat": 2,
+            }),
+        )
+        .await?;
+    crate::api::check(&v)?;
+    let items = Item::list_from(&v, "itemList");
+    let next = crate::model::s(&v, "cursor");
+    let has_more = crate::model::b(&v, "hasMore");
+    Ok((items, next, has_more))
+}

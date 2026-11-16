@@ -39,6 +39,8 @@ struct Inner {
     on_error: RefCell<Option<Box<dyn Fn(&str)>>>,
     on_eos: RefCell<Option<Box<dyn Fn()>>>,
     watch: RefCell<Option<gst::bus::BusWatchGuard>>,
+    /// ffmpeg remuxer feeding a LIVE stream (see `load_live`).
+    remux: RefCell<Option<std::process::Child>>,
 }
 
 #[derive(Clone)]
@@ -104,6 +106,7 @@ impl Player {
             on_error: RefCell::new(None),
             on_eos: RefCell::new(None),
             watch: RefCell::new(None),
+            remux: RefCell::new(None),
         });
 
         if let Some(p) = &inner.paintable {
@@ -188,6 +191,8 @@ impl Player {
     pub fn load(&self, urls: Vec<String>) {
         let i = &self.0;
         let _ = i.playbin.set_state(gst::State::Null);
+        self.kill_remux();
+        i.live.set(false);
         i.started.set(false);
         i.url_idx.set(0);
         if let Some(u) = urls.first() {
@@ -197,6 +202,45 @@ impl Player {
         if !i.urls.borrow().is_empty() {
             self.apply_state();
         }
+    }
+
+    fn kill_remux(&self) {
+        if let Some(mut c) = self.0.remux.borrow_mut().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Play a LIVE stream. TikTok serves HEVC inside FLV, which GStreamer's
+    /// FLV demuxer rejects, so ffmpeg remuxes it (no re-encode) into Matroska
+    /// on a pipe that playbin reads.
+    pub fn load_live(&self, url: &str) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        use std::process::{Command, Stdio};
+        let i = &self.0;
+        let _ = i.playbin.set_state(gst::State::Null);
+        self.kill_remux();
+        i.started.set(false);
+        i.url_idx.set(0);
+        i.live.set(true);
+        let h = headers();
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer"]);
+        if !h.user_agent.is_empty() {
+            cmd.args(["-user_agent", &h.user_agent]);
+        }
+        cmd.args(["-referer", "https://www.tiktok.com/", "-i", url, "-c", "copy", "-f", "matroska", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().map_err(|e| format!("ffmpeg is needed for LIVE: {e}"))?;
+        let fd = child.stdout.as_ref().map(|o| o.as_raw_fd()).ok_or("no ffmpeg pipe")?;
+        *i.remux.borrow_mut() = Some(child);
+        let uri = format!("fd://{fd}");
+        i.playbin.set_property("uri", &uri);
+        *i.urls.borrow_mut() = vec![uri];
+        self.apply_state();
+        Ok(())
     }
 
     pub fn has_media(&self) -> bool {
@@ -297,11 +341,16 @@ impl Player {
         self.0.want_playing.set(false);
         self.0.urls.borrow_mut().clear();
         let _ = self.0.playbin.set_state(gst::State::Null);
+        self.kill_remux();
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.playbin.set_state(gst::State::Null);
+        if let Some(mut c) = self.remux.borrow_mut().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }

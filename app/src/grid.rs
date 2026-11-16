@@ -84,7 +84,9 @@ impl VideoGrid {
             let loader = i.loader.borrow().clone();
             feed::push_feed(&i.ctx, &i.title, items, idx, loader);
         });
-        VideoGrid(inner)
+        let grid = VideoGrid(inner);
+        crate::ctx::keep_alive(&grid.0.root, grid.clone());
+        grid
     }
 
     fn weak(&self) -> Weak<Inner> {
@@ -204,6 +206,71 @@ impl VideoGrid {
     }
 }
 
+mod tile {
+    use gtk::glib;
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    /// A 3:4 cell: as tall as 4/3 of whatever width it is given.
+    #[derive(Default)]
+    pub struct Tile {
+        pub child: std::cell::RefCell<Option<gtk::Widget>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Tile {
+        const NAME: &'static str = "TtuTile";
+        type Type = super::Tile;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Tile {
+        fn dispose(&self) {
+            if let Some(c) = self.child.borrow_mut().take() {
+                c.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for Tile {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            if orientation == gtk::Orientation::Horizontal {
+                (40, 120, -1, -1)
+            } else {
+                let w = if for_size > 0 { for_size } else { 120 };
+                let h = w * 4 / 3;
+                (h, h, -1, -1)
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            if let Some(c) = self.child.borrow().as_ref() {
+                c.allocate(width, height, -1, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Tile(ObjectSubclass<tile::Tile>) @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Tile {
+    fn new(child: &impl IsA<gtk::Widget>) -> Tile {
+        use gtk::subclass::prelude::*;
+        let t: Tile = glib::Object::new();
+        child.set_parent(&t);
+        *t.imp().child.borrow_mut() = Some(child.clone().upcast());
+        t.set_overflow(gtk::Overflow::Hidden);
+        t
+    }
+}
+
 fn thumb(item: &Item) -> gtk::Widget {
     let pic = gtk::Picture::new();
     pic.set_content_fit(gtk::ContentFit::Cover);
@@ -211,8 +278,7 @@ fn thumb(item: &Item) -> gtk::Widget {
     let cover = if item.is_photo() { item.photos[0].url.clone() } else { item.video.cover.clone() };
     images::into_picture(&pic, &cover, 480);
 
-    let frame = gtk::AspectFrame::new(0.5, 0.5, 3.0 / 4.0, false);
-    frame.set_child(Some(&pic));
+    let frame = Tile::new(&pic);
     frame.add_css_class("ttu-thumb");
 
     let ov = gtk::Overlay::new();

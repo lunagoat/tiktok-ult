@@ -95,6 +95,7 @@ impl FeedView {
         let feed = FeedView(inner);
         feed.wire();
         feed.set_status(Status::Hidden);
+        crate::ctx::keep_alive(&feed.0.root, feed.clone());
         feed
     }
 

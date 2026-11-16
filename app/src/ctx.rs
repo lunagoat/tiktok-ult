@@ -18,6 +18,8 @@ pub struct Ctx {
     pub volume: Cell<f64>,
     /// The feed currently on screen, if any (target of keyboard shortcuts).
     pub active_feed: RefCell<Option<FeedView>>,
+    /// A non-feed pager on screen (LIVE) that should get next/previous keys.
+    pub active_pager: RefCell<Option<crate::pager::Pager>>,
     pub self_ref: RefCell<Weak<Ctx>>,
 }
 
@@ -81,4 +83,21 @@ impl Ctx {
     pub fn open_uri(&self, uri: &str) {
         gtk::UriLauncher::new(uri).launch(Some(&self.window), gtk::gio::Cancellable::NONE, |_| {});
     }
+}
+
+/// Tie `value` (typically the Rust state behind a screen) to the lifetime of
+/// `widget`: it is kept alive until the widget has been removed from the
+/// window for good. Lets callers drop their handle right after building UI.
+pub fn keep_alive<T: 'static>(widget: &impl IsA<gtk::Widget>, value: T) {
+    let holder = Rc::new(RefCell::new(Some(value)));
+    widget.connect_unrealize(move |w| {
+        let (holder, w) = (holder.clone(), w.downgrade());
+        // Unrealize also happens on reparenting; only let go if the widget
+        // is still detached once the main loop is idle again.
+        gtk::glib::idle_add_local_once(move || {
+            if w.upgrade().map(|w| w.root().is_none()).unwrap_or(true) {
+                holder.borrow_mut().take();
+            }
+        });
+    });
 }

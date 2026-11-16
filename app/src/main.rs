@@ -8,6 +8,9 @@
 #![allow(dead_code)]
 
 mod api;
+mod api_comments;
+mod api_profile;
+mod api_search;
 mod bridge;
 mod comments;
 mod ctx;
@@ -83,6 +86,14 @@ fn debug_call(args: &[String]) -> glib::ExitCode {
         b.shutdown();
         ml.quit();
     });
+    // Never hang (e.g. when the bridge cannot open a display).
+    let ml = main_loop.clone();
+    let b = bridge.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_secs(45), move || {
+        eprintln!("error: timed out waiting for the bridge");
+        b.shutdown();
+        ml.quit();
+    });
     main_loop.run();
     glib::ExitCode::SUCCESS
 }
@@ -144,9 +155,10 @@ fn build_ui(app: &adw::Application) {
         window: window.clone(),
         nav: nav.clone(),
         toasts,
-        muted: Cell::new(false),
+        muted: Cell::new(std::env::var_os("TTU_MUTED").is_some()),
         volume: Cell::new(1.0),
         active_feed: RefCell::new(None),
+        active_pager: RefCell::new(None),
         self_ref: RefCell::new(std::rc::Weak::new()),
     });
     *ctx.self_ref.borrow_mut() = Rc::downgrade(&ctx);
@@ -169,7 +181,7 @@ fn build_ui(app: &adw::Application) {
     topbar.add_css_class("ttu-topbar");
     topbar.set_valign(gtk::Align::Start);
     let live_btn = icons::button("live", "#ffffff", 24, "LIVE");
-    let mute_btn = icons::button("volume", "#ffffff", 22, "Mute (M)");
+    let mute_btn = icons::button(if ctx.muted.get() { "mute" } else { "volume" }, "#ffffff", 22, "Mute (M)");
     let left = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     left.append(&live_btn);
     left.append(&mute_btn);
@@ -339,7 +351,15 @@ fn build_ui(app: &adw::Application) {
                 search::open(&ctx, None);
                 return glib::Propagation::Stop;
             }
-            let Some(feed) = ctx.active_feed.borrow().clone() else { return glib::Propagation::Proceed };
+            let Some(feed) = ctx.active_feed.borrow().clone() else {
+                let Some(pager) = ctx.active_pager.borrow().clone() else { return glib::Propagation::Proceed };
+                match key {
+                    gdk::Key::Down | gdk::Key::j | gdk::Key::Page_Down => pager.next(),
+                    gdk::Key::Up | gdk::Key::k | gdk::Key::Page_Up => pager.prev(),
+                    _ => return glib::Propagation::Proceed,
+                }
+                return glib::Propagation::Stop;
+            };
             let page = feed.current_page();
             match key {
                 gdk::Key::Down | gdk::Key::j | gdk::Key::Page_Down => feed.next(),
@@ -426,6 +446,28 @@ fn build_ui(app: &adw::Application) {
                 Box::pin(async move { api::for_you(&b).await })
             });
             for_you.set_loader(loader);
+        });
+    }
+
+    // Debug hook: TTU_TEST=live | profile:NAME | search:QUERY | discover |
+    // inbox | me | comments | share opens that screen a few seconds after start.
+    if let Ok(test) = std::env::var("TTU_TEST") {
+        let (ctx, stack) = (ctx.clone(), stack.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_secs(9), move || {
+            let (kind, arg) = test.split_once(':').unwrap_or((test.as_str(), ""));
+            match kind {
+                "live" => live::open(&ctx),
+                "profile" => profile::open_by_name(&ctx, arg),
+                "search" => search::open(&ctx, Some(arg)),
+                "discover" | "inbox" | "me" => stack.set_visible_child_name(kind),
+                "comments" | "share" => {
+                    let page = ctx.active_feed.borrow().as_ref().and_then(|f| f.current_page());
+                    if let Some(p) = page {
+                        if kind == "comments" { p.open_comments() } else { p.open_share() }
+                    }
+                }
+                _ => {}
+            }
         });
     }
 

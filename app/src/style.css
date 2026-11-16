@@ -62,3 +62,203 @@ button.ttu-tab.active image { opacity: 1; }
 .ttu-grid { background: #000; }
 .ttu-grid flowboxchild { padding: 0; border-radius: 0; }
 .ttu-thumb { background: #161616; }
+
+.ttu-c-list { padding: 12px 14px; }
+.ttu-c-input { padding: 10px 12px; }
+button.ttu-c-text-button { padding: 0; min-height: 0; background: none; box-shadow: none; }
+button.ttu-c-name { font-weight: 700; }
+button.ttu-c-avatar { padding: 0; min-height: 0; min-width: 0; background: none; box-shadow: none; border-radius: 999px; }
+.ttu-c-like-count { font-size: 11px; color: #888888; }
+
+.ttu-live-cover { filter: blur(18px) brightness(0.6); }
+button.ttu-live-chip { background: rgba(0,0,0,0.38); border-radius: 999px; padding: 3px 14px 3px 3px; box-shadow: none; }
+button.ttu-live-chip:hover { background: rgba(0,0,0,0.55); }
+.ttu-live-name { font-weight: 700; font-size: 13.5px; color: #fff; }
+.ttu-live-viewers { font-size: 11.5px; color: rgba(255,255,255,0.8); }
+.ttu-live-badge { background: #fe2c55; color: #fff; font-weight: 800; font-size: 12px; padding: 2px 8px; border-radius: 4px; }
+
+.ttu-surface { background: #000; color: #fff; }
+.ttu-page-title { font-size: 17px; font-weight: 700; }
+.ttu-list, .ttu-list row { background: transparent; }
+.ttu-list row:hover { background: rgba(255,255,255,0.06); }
+button.ttu-inbox-messages { background: rgba(255,255,255,0.08); border-radius: 12px; padding: 12px 14px; box-shadow: none; }
+button.ttu-inbox-messages:hover { background: rgba(255,255,255,0.13); }
+
+/* Profile styles */
+.ttu-p-topbar {
+  padding: 8px 12px;
+  background-color: #000;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.ttu-p-topbar-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #fff;
+}
+.ttu-p-content {
+  background-color: #000;
+  padding-bottom: 32px;
+}
+.ttu-p-avatar {
+  border-radius: 999px;
+}
+.ttu-p-username {
+  font-size: 15px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+}
+.ttu-p-stat-num {
+  font-size: 17px;
+  font-weight: 700;
+  color: #fff;
+}
+.ttu-p-stat-label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+}
+button.ttu-p-follow-btn {
+  font-weight: 600;
+  font-size: 14px;
+  min-width: 120px;
+  min-height: 36px;
+  padding: 0 18px;
+}
+button.ttu-p-follow-btn.suggested-action {
+  background-color: #fe2c55;
+  color: #fff;
+}
+button.ttu-p-follow-btn.suggested-action:hover {
+  background-color: #e02449;
+}
+button.ttu-p-following {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+button.ttu-p-following:hover {
+  background-color: rgba(255, 255, 255, 0.18);
+}
+button.ttu-p-live-btn {
+  background-color: #fe2c55;
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  min-height: 36px;
+  padding: 0 14px;
+}
+button.ttu-p-live-btn:hover {
+  background-color: #e02449;
+}
+.ttu-p-bio {
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.85);
+  line-height: 1.3;
+}
+.ttu-p-tabbar {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  margin-top: 8px;
+  margin-bottom: 2px;
+}
+button.ttu-p-tab {
+  background: none;
+  box-shadow: none;
+  padding: 10px 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.55);
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+button.ttu-p-tab:hover {
+  color: rgba(255, 255, 255, 0.85);
+  background: none;
+}
+button.ttu-p-tab.active {
+  color: #fff;
+  font-weight: 700;
+  border-bottom-color: #fff;
+}
+button.ttu-p-menu-item {
+  padding: 8px 12px;
+  border-radius: 6px;
+  color: #fff;
+}
+button.ttu-p-menu-item:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+/* ---------------------------------------------------- search / discover */
+.ttu-s-page, .ttu-s-pane { background: #000; color: #fff; }
+
+.ttu-s-topbar {
+  padding: 6px 8px 8px 4px;
+  background: #000;
+}
+.ttu-s-entry {
+  min-height: 38px;
+  padding: 2px 12px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.12);
+  box-shadow: none;
+  outline: none;
+  color: #fff;
+}
+.ttu-s-entry text {
+  background: transparent;
+  color: #fff;
+}
+.ttu-s-entry:focus-within {
+  background-color: rgba(255, 255, 255, 0.18);
+  outline: none;
+  box-shadow: none;
+}
+.ttu-s-entry image { color: rgba(255, 255, 255, 0.6); }
+
+button.ttu-s-discover-entry {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.10);
+  box-shadow: none;
+}
+button.ttu-s-discover-entry:hover { background-color: rgba(255, 255, 255, 0.16); }
+.ttu-s-placeholder { color: rgba(255, 255, 255, 0.6); font-size: 14.5px; }
+.ttu-s-heading { font-size: 20px; font-weight: 800; color: #fff; }
+
+.ttu-s-seg {
+  margin: 2px 12px 10px 12px;
+  padding: 3px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.10);
+}
+button.ttu-s-segbtn {
+  padding: 6px 0;
+  border-radius: 999px;
+  background: none;
+  box-shadow: none;
+  border: none;
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.62);
+}
+button.ttu-s-segbtn:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
+button.ttu-s-segbtn.active { background: #fff; color: #000; font-weight: 700; }
+
+.ttu-s-status {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 15px;
+}
+
+.ttu-s-hint { background: #000; }
+.ttu-s-hint .title { color: #fff; }
+.ttu-s-hint .description { color: rgba(255, 255, 255, 0.6); }
+
+.ttu-s-users { background: #000; }
+button.ttu-s-user {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  border: none;
+}
+button.ttu-s-user:hover { background-color: rgba(255, 255, 255, 0.06); }
+.ttu-s-user-name { font-size: 15px; font-weight: 700; color: #fff; }
+.ttu-s-user-sub { font-size: 13px; color: rgba(255, 255, 255, 0.55); }
