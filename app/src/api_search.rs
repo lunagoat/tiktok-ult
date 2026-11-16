@@ -157,3 +157,21 @@ fn impr(v: &Value) -> String {
 fn more(v: &Value) -> bool {
     b(v, "has_more") || b(v, "hasMore")
 }
+
+/// Suggested queries for what has been typed so far.
+pub async fn suggest(bridge: &Bridge, keyword: &str) -> Result<Vec<String>, String> {
+    let v = bridge
+        .get("/api/search/general/preview/", serde_json::json!({"keyword": keyword, "from_page": "search"}))
+        .await?;
+    crate::api::check(&v)?;
+    Ok(v.get("sug_list")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.get("content").and_then(serde_json::Value::as_str))
+                .filter(|c| !c.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default())
+}

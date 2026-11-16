@@ -319,6 +319,17 @@ impl Bridge {
         self.json_request(json!({"cmd": "call", "base": base, "path": path, "params": params})).await
     }
 
+    /// GET a binary resource (e.g. protobuf) through the page.
+    pub async fn get_binary(&self, base: &str, path: &str, params: Value) -> Result<Vec<u8>, String> {
+        let (status, body) = self
+            .request(json!({"cmd": "call", "base": base, "path": path, "params": params, "binary": true}))
+            .await?;
+        if body.is_empty() {
+            return Err(format!("{path}: empty response (HTTP {status})"));
+        }
+        Ok(glib::base64_decode(&body))
+    }
+
     /// Fetch a tiktok.com page and return its embedded rehydration JSON
     /// (`__UNIVERSAL_DATA_FOR_REHYDRATION__.__DEFAULT_SCOPE__`).
     pub async fn page_data(&self, path: &str) -> Result<Value, String> {
@@ -333,6 +344,21 @@ impl Bridge {
     /// as text (supported by the browser and Electron bridges).
     pub async fn exec(&self, js: &str) -> Result<String, String> {
         let (_, body) = self.request(json!({"cmd": "exec", "js": js})).await?;
+        Ok(body)
+    }
+
+    /// Debug aid: recent write requests made by the bridge's pages.
+    pub async fn netlog(&self, pattern: &str) -> Result<String, String> {
+        let (_, body) = self.request(json!({"cmd": "netlog", "match": pattern})).await?;
+        Ok(body)
+    }
+
+    /// Drive the bridge's second hidden tab (used for direct messages).
+    /// `op` is e.g. {"op":"open","url":..}, {"op":"exec","js":..},
+    /// {"op":"type","text":..}, {"op":"key","key":"Enter"}, {"op":"click","x":..,"y":..}.
+    pub async fn aux(&self, mut op: Value) -> Result<String, String> {
+        op["cmd"] = json!("aux");
+        let (_, body) = self.request(op).await?;
         Ok(body)
     }
 

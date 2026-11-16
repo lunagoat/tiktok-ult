@@ -23,6 +23,7 @@ mod inbox;
 mod live;
 mod model;
 mod pager;
+mod pb;
 mod phone_frame;
 mod player;
 mod profile;

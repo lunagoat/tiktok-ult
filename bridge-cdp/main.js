@@ -101,9 +101,9 @@ function cdp(method, params = {}, sess = session) {
 }
 
 /// Evaluate an expression in the page and return its (awaited) value.
-async function pageEval(expression, timeoutMs = 30000) {
+async function pageEval(expression, timeoutMs = 30000, sess = session) {
   const r = await Promise.race([
-    cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }),
+    cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sess),
     sleep(timeoutMs).then(() => { throw new Error('timed out'); }),
   ]);
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || 'script error');
@@ -166,7 +166,16 @@ function callScript(req) {
     init.signal = ctl.signal;
     try {
       const r = await fetch(url, init);
-      const body = await r.text();
+      let body;
+      if (req.binary) {
+        // Binary payloads (LIVE chat protobuf) travel as base64.
+        const buf = new Uint8Array(await r.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+        body = btoa(bin);
+      } else {
+        body = await r.text();
+      }
       return JSON.stringify({ status: r.status, body });
     } finally { clearTimeout(timer); }
   })().catch((e) => JSON.stringify({ status: 0, error: String(e) }))`;
@@ -203,7 +212,23 @@ function answer(id, script) {
 
 // --------------------------------------------------------------- browser
 
+// Debug aid: the last few write requests the pages made (URL, headers, body),
+// as seen by DevTools. Read with the "netlog" command.
+const netlog = [];
+function logWrite(msg) {
+  if (msg.method === 'Network.requestWillBeSent') {
+    const r = msg.params.request;
+    if (r.method === 'GET' || !/tiktok\.com/.test(r.url)) return;
+    netlog.push({ id: msg.params.requestId, method: r.method, url: r.url, headers: r.headers, body: r.postData || null });
+    if (netlog.length > 40) netlog.shift();
+  } else if (msg.method === 'Network.requestWillBeSentExtraInfo') {
+    const e = netlog.find((x) => x.id === msg.params.requestId);
+    if (e) e.headers = Object.assign({}, e.headers, msg.params.headers);
+  }
+}
+
 function onEvent(msg) {
+  if (msg.method && msg.method.startsWith('Network.requestWillBeSent')) logWrite(msg);
   if (msg.sessionId !== session) return;
   switch (msg.method) {
     case 'Network.requestWillBeSent':
@@ -287,6 +312,7 @@ async function startBrowser(show, url) {
   ws.onclose = () => { for (const p of pending.values()) p.reject(new Error('closed')); pending.clear(); };
 
   session = null;
+  aux = null;
   let target = null;
   for (let i = 0; i < 50 && !target; i++) {
     const { targetInfos } = await cdp('Target.getTargets', {}, null);
@@ -327,10 +353,66 @@ async function restart(show, url) {
 
 // -------------------------------------------------------------- commands
 
+// A second hidden tab (direct messages). It is driven only through what a
+// user could do: reading the rendered page and real keyboard/mouse input.
+let aux = null;  // { targetId, session }
+
+async function auxCommand(id, cmd) {
+  const ok = (body) => emit({ type: 'resp', id, status: 200, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  try {
+    if (cmd.op === 'close') {
+      if (aux) { await cdp('Target.closeTarget', { targetId: aux.targetId }, null).catch(() => {}); aux = null; }
+      return ok('closed');
+    }
+    if (cmd.op === 'open') {
+      if (!aux) {
+        const { targetId } = await cdp('Target.createTarget', { url: cmd.url || 'about:blank' }, null);
+        const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true }, null);
+        aux = { targetId, session: sessionId };
+        await cdp('Page.enable', {}, sessionId);
+        await cdp('Network.enable', {}, sessionId);
+      } else if (cmd.url) {
+        await cdp('Page.navigate', { url: cmd.url }, aux.session);
+      }
+      return ok('opened');
+    }
+    if (!aux) throw new Error('aux tab is not open');
+    const s = aux.session;
+    switch (cmd.op) {
+      case 'exec': {
+        const v = await pageEval(String(cmd.js), 20000, s);
+        return ok(v === undefined ? '' : v);
+      }
+      case 'type':
+        await cdp('Input.insertText', { text: String(cmd.text || '') }, s);
+        return ok('typed');
+      case 'key': {
+        const key = cmd.key || 'Enter';
+        const code = { Enter: 13, Escape: 27, Backspace: 8, Tab: 9 }[key] || 0;
+        const base = { key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code };
+        await cdp('Input.dispatchKeyEvent', Object.assign({ type: 'keyDown', text: key === 'Enter' ? '\r' : undefined }, base), s);
+        await cdp('Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, base), s);
+        return ok('key');
+      }
+      case 'click': {
+        const p = { x: Number(cmd.x), y: Number(cmd.y), button: 'left', clickCount: 1 };
+        await cdp('Input.dispatchMouseEvent', Object.assign({ type: 'mouseMoved' }, p), s);
+        await cdp('Input.dispatchMouseEvent', Object.assign({ type: 'mousePressed' }, p), s);
+        await cdp('Input.dispatchMouseEvent', Object.assign({ type: 'mouseReleased' }, p), s);
+        return ok('clicked');
+      }
+      default:
+        throw new Error('unknown aux op ' + cmd.op);
+    }
+  } catch (e) {
+    emit({ type: 'resp', id, status: 0, error: e.message });
+  }
+}
+
 let pendingUrl = null;
 async function handle(cmd) {
   const id = cmd.id === undefined ? null : cmd.id;
-  if (visible && ['call', 'pagedata', 'universal', 'cookies'].includes(cmd.cmd)) {
+  if (visible && ['call', 'pagedata', 'universal', 'cookies', 'aux', 'exec'].includes(cmd.cmd)) {
     // No page to talk to while the interactive window owns the profile.
     if (cmd.cmd === 'cookies') emit({ type: 'cookies', id, cookie: '', loggedIn: false, ua: '' });
     else emit({ type: 'resp', id, status: 0, error: 'the TikTok window is open; close it to continue' });
@@ -381,6 +463,23 @@ async function handle(cmd) {
       } catch (e) {}
       await cdp('Page.navigate', { url: HOME }).catch(() => {});
       break;
+    case 'aux':
+      auxCommand(id, cmd);
+      break;
+    case 'netlog': {
+      const want = cmd.match ? new RegExp(cmd.match) : null;
+      const out = netlog.filter((x) => !want || want.test(x.url)).map((x) => {
+        const h = {};
+        for (const [k, v] of Object.entries(x.headers || {})) {
+          // Never hand out session cookies; long values are shortened.
+          if (/^cookie$/i.test(k)) continue;
+          h[k] = String(v).length > 80 ? String(v).slice(0, 40) + '…(' + String(v).length + ')' : v;
+        }
+        return { method: x.method, url: x.url, headers: h, body: x.body };
+      });
+      emit({ type: 'resp', id, status: 200, body: JSON.stringify(out) });
+      break;
+    }
     case 'exec':
       // Debug aid: evaluate an expression and return its value as the body.
       pageEval(String(cmd.js), 15000)

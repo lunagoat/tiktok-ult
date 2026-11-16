@@ -40,6 +40,8 @@ async fn handle(bridge: &Bridge, line: &str) -> Value {
         "post" => bridge.post(&path, params, body).await,
         "page" => bridge.page_data(&path).await,
         "exec" => bridge.exec(&text("js")).await.map(Value::String),
+        "netlog" => bridge.netlog(&text("match")).await.map(Value::String),
+        "aux" => bridge.aux(req.get("op").cloned().unwrap_or_else(|| json!({}))).await.map(Value::String),
         "status" => Ok(json!({"loggedIn": bridge.logged_in()})),
         other => Err(format!("unknown kind {other:?}")),
     };

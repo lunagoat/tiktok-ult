@@ -213,7 +213,16 @@
       // window.fetch here is whatever the page installed on top of ours,
       // i.e. the signing wrapper.
       const r = await window.fetch(url, init);
-      const text = await r.text();
+      let text;
+      if (req.binary) {
+        // Binary payloads (LIVE chat protobuf) travel as base64.
+        const buf = new Uint8Array(await r.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+        text = btoa(bin);
+      } else {
+        text = await r.text();
+      }
       post({ type: 'resp', id, status: r.status, body: text });
     } catch (e) {
       post({ type: 'resp', id, status: 0, error: String(e) });

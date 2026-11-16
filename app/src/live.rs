@@ -351,6 +351,9 @@ struct LivePage {
     cover: gtk::Picture,
     spinner: adw::Spinner,
     ended: gtk::Label,
+    chat: gtk::Box,
+    /// Bumped to stop the running chat poll.
+    chat_gen: Cell<u64>,
     active: Cell<bool>,
     url_idx: Cell<usize>,
 }
@@ -436,6 +439,17 @@ impl LivePage {
         badge.set_can_target(false);
         root.add_overlay(&badge);
 
+        // Live chat: the most recent messages, bottom-left above the title.
+        let chat = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        chat.add_css_class("ttu-live-chat");
+        chat.set_halign(gtk::Align::Start);
+        chat.set_valign(gtk::Align::End);
+        chat.set_margin_start(10);
+        chat.set_margin_end(70);
+        chat.set_margin_bottom(if room.title.trim().is_empty() { 22 } else { 92 });
+        chat.set_can_target(false);
+        root.add_overlay(&chat);
+
         if !room.title.trim().is_empty() {
             let title = gtk::Label::new(Some(&room.title));
             title.set_wrap(true);
@@ -462,6 +476,8 @@ impl LivePage {
             cover,
             spinner,
             ended,
+            chat,
+            chat_gen: Cell::new(0),
             active: Cell::new(false),
             url_idx: Cell::new(0),
         });
@@ -524,9 +540,110 @@ impl LivePage {
         self.picture.set_content_fit(fit);
     }
 
-    fn set_active(&self, active: bool) {
+    fn push_chat(&self, name: &str, text: &str) {
+        let l = gtk::Label::new(None);
+        l.set_markup(&format!(
+            "<span alpha=\"72%\" weight=\"bold\">{}</span>  {}",
+            glib::markup_escape_text(name),
+            glib::markup_escape_text(text)
+        ));
+        l.set_wrap(true);
+        l.set_wrap_mode(pango::WrapMode::WordChar);
+        l.set_xalign(0.0);
+        l.set_halign(gtk::Align::Start);
+        l.set_lines(3);
+        l.set_ellipsize(pango::EllipsizeMode::End);
+        l.add_css_class("ttu-live-chat-line");
+        self.chat.append(&l);
+        while self.chat.observe_children().n_items() > 8 {
+            match self.chat.first_child() {
+                Some(c) => self.chat.remove(&c),
+                None => break,
+            }
+        }
+    }
+
+    fn clear_chat(&self) {
+        while let Some(c) = self.chat.first_child() {
+            self.chat.remove(&c);
+        }
+    }
+
+    /// Poll the room's chat (protobuf over HTTP, through the bridge) while
+    /// this page is active.
+    fn start_chat(self: &Rc<Self>) {
+        let gen = self.chat_gen.get() + 1;
+        self.chat_gen.set(gen);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let (mut cursor, mut ext) = (String::new(), String::new());
+            let mut first = true;
+            loop {
+                let Some(p) = weak.upgrade().filter(|p| p.chat_gen.get() == gen) else { break };
+                let (bridge, room) = (p.ctx.bridge.clone(), p.room.id.clone());
+                drop(p);
+                let result = bridge
+                    .get_binary(
+                        WEBCAST,
+                        "/webcast/im/fetch/",
+                        json!({
+                            "room_id": room, "cursor": cursor, "internal_ext": ext, "fetch_rule": 1,
+                            "identity": "audience", "last_rtt": 0, "live_id": 12,
+                            "resp_content_type": "protobuf", "version_code": 270000, "did_rule": 3,
+                            "device_platform": "web", "update_version_code": "5.0.0", "sup_ws_ds_opt": 1,
+                        }),
+                    )
+                    .await;
+                let Some(p) = weak.upgrade().filter(|p| p.chat_gen.get() == gen) else { break };
+                let mut wait = 4000;
+                if let Ok(data) = result {
+                    let mut lines: Vec<(String, String)> = Vec::new();
+                    for (field, val) in crate::pb::fields(&data) {
+                        let crate::pb::Val::Bytes(msg) = val else { continue };
+                        if field != 1 || crate::pb::text(msg, 1) != "WebcastChatMessage" {
+                            continue;
+                        }
+                        let Some(payload) = crate::pb::bytes(msg, 2) else { continue };
+                        let name = crate::pb::bytes(payload, 2).map(|u| crate::pb::text(u, 3)).unwrap_or_default();
+                        let text = crate::pb::text(payload, 3);
+                        if !text.is_empty() {
+                            lines.push((name, text));
+                        }
+                    }
+                    let c = crate::pb::text(&data, 2);
+                    if !c.is_empty() {
+                        cursor = c;
+                    }
+                    let e = crate::pb::text(&data, 5);
+                    if !e.is_empty() {
+                        ext = e;
+                    }
+                    wait = crate::pb::num(&data, 3).clamp(1000, 5000);
+                    // The first batch is backlog; show just its tail.
+                    if first && lines.len() > 4 {
+                        let n = lines.len();
+                        lines.drain(..n - 4);
+                    }
+                    first = false;
+                    for (name, text) in &lines {
+                        p.push_chat(name, text);
+                    }
+                }
+                drop(p);
+                glib::timeout_future(std::time::Duration::from_millis(wait)).await;
+            }
+        });
+    }
+
+    fn set_active(self: &Rc<Self>, active: bool) {
         if self.active.replace(active) == active {
             return;
+        }
+        if !active {
+            self.chat_gen.set(self.chat_gen.get() + 1);
+            self.clear_chat();
+        } else {
+            self.start_chat();
         }
         if active {
             self.ended.set_visible(false);

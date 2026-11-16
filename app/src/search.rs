@@ -567,6 +567,87 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
             }
         });
     }
+    // Suggestions while typing: a list that replaces the results until a
+    // suggestion is picked or Enter is pressed.
+    {
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("ttu-list");
+        let sw = gtk::ScrolledWindow::new();
+        sw.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        sw.set_child(Some(&list));
+        stack.add_named(&sw, Some("sug"));
+
+        // Bumped whenever the typed text changes or a search starts, so a
+        // slow answer for older text is dropped.
+        let seq = Rc::new(std::cell::Cell::new(0u64));
+        // The query whose results are showing; typing it again (or the delayed
+        // change signal after picking it) must not reopen the list.
+        let shown: Rc<RefCell<String>> = Rc::new(RefCell::new(query.unwrap_or("").trim().to_string()));
+        let words: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        entry.set_search_delay(220);
+        {
+            let (c, st, seg, list) = (ctx.clone(), stack.clone(), seg.clone(), list.clone());
+            let (seq, shown, words) = (seq.clone(), shown.clone(), words.clone());
+            entry.connect_search_changed(move |e| {
+                let n = seq.get() + 1;
+                seq.set(n);
+                let q = e.text().trim().to_string();
+                if q.is_empty() || q == *shown.borrow() {
+                    return;
+                }
+                let (bridge, st, seg, list) = (c.bridge.clone(), st.clone(), seg.clone(), list.clone());
+                let (seq, words) = (seq.clone(), words.clone());
+                glib::spawn_future_local(async move {
+                    let Ok(found) = api_search::suggest(&bridge, &q).await else { return };
+                    if seq.get() != n || found.is_empty() {
+                        return;
+                    }
+                    list.remove_all();
+                    for w in &found {
+                        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                        row.set_margin_top(11);
+                        row.set_margin_bottom(11);
+                        row.set_margin_start(16);
+                        row.set_margin_end(16);
+                        let ic = icons::image("search", "#ffffff", 18);
+                        ic.set_opacity(0.6);
+                        row.append(&ic);
+                        let l = gtk::Label::new(Some(w));
+                        l.set_xalign(0.0);
+                        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        row.append(&l);
+                        list.append(&row);
+                    }
+                    *words.borrow_mut() = found;
+                    seg.set_visible(false);
+                    st.set_visible_child_name("sug");
+                });
+            });
+        }
+        {
+            // Enter: whatever is still in flight must not cover the results.
+            let (seq, shown) = (seq.clone(), shown.clone());
+            entry.connect_activate(move |e| {
+                seq.set(seq.get() + 1);
+                *shown.borrow_mut() = e.text().trim().to_string();
+            });
+        }
+        {
+            let (c, st, cur) = (ctx.clone(), stack.clone(), current.clone());
+            let (buttons, seg, entry) = (buttons.clone(), seg.clone(), entry.downgrade());
+            list.connect_row_activated(move |_, row| {
+                let Some(q) = words.borrow().get(row.index().max(0) as usize).cloned() else { return };
+                seq.set(seq.get() + 1);
+                *shown.borrow_mut() = q.clone();
+                if let Some(e) = entry.upgrade() {
+                    e.set_text(&q);
+                    e.set_position(-1);
+                }
+                run(&c, &st, &cur, &seg, &buttons, &q);
+            });
+        }
+    }
     {
         // The window's key handler ignores Escape while an entry has focus;
         // GtkSearchEntry still reports it as "stop search".
