@@ -1,0 +1,60 @@
+window.ttu, .ttu-feed, .ttu-page { background: #000; color: #fff; }
+.ttu-page picture { background: #000; }
+
+.ttu-shade {
+  background-image: linear-gradient(to bottom, rgba(0,0,0,0), rgba(0,0,0,0.25) 45%, rgba(0,0,0,0.6));
+}
+.ttu-shadow { filter: drop-shadow(0 1px 2px rgba(0,0,0,0.55)); }
+
+.ttu-author { font-weight: 700; font-size: 16px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+.ttu-desc { font-size: 14.5px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+.ttu-desc link, .ttu-desc link:visited { color: #fff; font-weight: 700; text-decoration: none; }
+.ttu-music { font-size: 13.5px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+.ttu-status { color: rgba(255,255,255,0.75); font-size: 15px; }
+
+button.ttu-plain { padding: 0; min-height: 0; background: none; box-shadow: none; }
+button.ttu-plain:hover { background: none; opacity: 0.85; }
+
+button.ttu-rail-btn { padding: 4px 6px; background: none; box-shadow: none; border-radius: 12px; }
+button.ttu-rail-btn:hover { background: rgba(255,255,255,0.10); }
+button.ttu-rail-btn:active image { transform: scale(0.85); }
+button.ttu-rail-btn image { transition: transform 120ms ease-out; }
+.ttu-rail-count { font-size: 12.5px; font-weight: 600; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+
+button.ttu-avatar-btn { padding: 0; border: 2px solid #fff; background: none; }
+button.ttu-follow-badge {
+  min-width: 22px; min-height: 22px; padding: 0; border-radius: 999px;
+  background: #fe2c55; color: #fff; box-shadow: none; border: none;
+}
+button.ttu-follow-badge:hover { background: #ff4d70; }
+
+button.ttu-iconbtn { background: none; box-shadow: none; }
+button.ttu-iconbtn:hover { background: rgba(255,255,255,0.12); }
+
+@keyframes ttu-burst {
+  0%   { opacity: 0; transform: scale(0.4) rotate(-12deg); }
+  25%  { opacity: 1; transform: scale(1.15) rotate(-8deg); }
+  60%  { opacity: 1; transform: scale(1.0) rotate(-8deg); }
+  100% { opacity: 0; transform: scale(1.5) translateY(-40px) rotate(-8deg); }
+}
+.ttu-burst { animation: ttu-burst 700ms ease-out forwards; }
+
+scale.ttu-progress { padding: 0; margin: 0; min-height: 10px; }
+scale.ttu-progress trough { min-height: 2px; border-radius: 0; background: rgba(255,255,255,0.22); transition: min-height 120ms; }
+scale.ttu-progress highlight { min-height: 2px; border-radius: 0; background: rgba(255,255,255,0.9); transition: min-height 120ms; }
+scale.ttu-progress slider { min-width: 0; min-height: 0; margin: 0; background: transparent; box-shadow: none; border: none; }
+scale.ttu-progress:hover trough, scale.ttu-progress:hover highlight { min-height: 6px; }
+scale.ttu-progress:hover slider { min-width: 12px; min-height: 12px; margin: -4px; background: #fff; border-radius: 999px; }
+
+.ttu-topbar { padding: 8px 8px 18px 8px; background-image: linear-gradient(to bottom, rgba(0,0,0,0.45), rgba(0,0,0,0)); }
+button.ttu-toptab { background: none; box-shadow: none; padding: 4px 9px; font-size: 16px; font-weight: 600;
+  color: rgba(255,255,255,0.62); text-shadow: 0 1px 2px rgba(0,0,0,0.6); border-radius: 0; border-bottom: 2px solid transparent; }
+button.ttu-toptab:hover { color: #fff; background: none; }
+button.ttu-toptab.active { color: #fff; font-weight: 800; border-bottom-color: #fff; }
+
+.ttu-tabbar { background: #000; border-top: 1px solid rgba(255,255,255,0.10); padding: 2px 0; }
+button.ttu-tab { background: none; box-shadow: none; border-radius: 10px; padding: 4px 0; color: rgba(255,255,255,0.55); font-size: 11px; font-weight: 600; }
+button.ttu-tab:hover { background: rgba(255,255,255,0.07); }
+button.ttu-tab.active { color: #fff; }
+button.ttu-tab image { opacity: 0.55; }
+button.ttu-tab.active image { opacity: 1; }

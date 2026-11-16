@@ -1,0 +1,307 @@
+//! GStreamer playbin wrapper rendering into a `gdk::Paintable`
+//! (gtk4paintablesink, zero-copy GL when available).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
+
+use gst::prelude::*;
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+
+use crate::bridge::MediaHeaders;
+
+static HEADERS: OnceLock<Mutex<MediaHeaders>> = OnceLock::new();
+
+pub fn set_headers(h: MediaHeaders) {
+    *HEADERS.get_or_init(Default::default).lock().unwrap() = h;
+}
+
+pub fn headers() -> MediaHeaders {
+    HEADERS.get_or_init(Default::default).lock().unwrap().clone()
+}
+
+pub fn init() {
+    gst::init().expect("gstreamer init");
+    gstgtk4::plugin_register_static().expect("gtk4paintablesink");
+}
+
+struct Inner {
+    playbin: gst::Element,
+    paintable: Option<gdk::Paintable>,
+    urls: RefCell<Vec<String>>,
+    url_idx: Cell<usize>,
+    want_playing: Cell<bool>,
+    looping: Cell<bool>,
+    live: Cell<bool>,
+    started: Cell<bool>,
+    on_first_frame: RefCell<Option<Box<dyn Fn()>>>,
+    on_error: RefCell<Option<Box<dyn Fn(&str)>>>,
+    on_eos: RefCell<Option<Box<dyn Fn()>>>,
+    watch: RefCell<Option<gst::bus::BusWatchGuard>>,
+}
+
+#[derive(Clone)]
+pub struct Player(Rc<Inner>);
+
+impl Player {
+    /// `video == false` builds an audio-only player (slideshow music).
+    pub fn new(video: bool) -> Player {
+        let playbin = gst::ElementFactory::make("playbin3")
+            .build()
+            .or_else(|_| gst::ElementFactory::make("playbin").build())
+            .expect("playbin");
+
+        let mut paintable = None;
+        if video {
+            let gtksink = gst::ElementFactory::make("gtk4paintablesink").build().expect("gtk4paintablesink");
+            let p = gtksink.property::<gdk::Paintable>("paintable");
+            let sink: gst::Element = if p.property::<Option<gdk::GLContext>>("gl-context").is_some() {
+                gst::ElementFactory::make("glsinkbin")
+                    .property("sink", &gtksink)
+                    .build()
+                    .unwrap_or(gtksink)
+            } else {
+                gtksink
+            };
+            playbin.set_property("video-sink", &sink);
+            paintable = Some(p);
+        } else {
+            let fake = gst::ElementFactory::make("fakesink").build().expect("fakesink");
+            playbin.set_property("video-sink", &fake);
+        }
+
+        // Session headers for the CDN (it 403s without the chain-token cookie).
+        playbin.connect("source-setup", false, |args| {
+            let src = args[1].get::<gst::Element>().ok()?;
+            let h = headers();
+            if src.find_property("user-agent").is_some() && !h.user_agent.is_empty() {
+                src.set_property("user-agent", &h.user_agent);
+            }
+            if src.find_property("extra-headers").is_some() {
+                let mut b = gst::Structure::builder("headers").field("Referer", "https://www.tiktok.com/");
+                if !h.cookie.is_empty() {
+                    b = b.field("Cookie", &h.cookie);
+                }
+                src.set_property("extra-headers", b.build());
+            }
+            if src.find_property("keep-alive").is_some() {
+                src.set_property("keep-alive", true);
+            }
+            None
+        });
+
+        let inner = Rc::new(Inner {
+            playbin,
+            paintable,
+            urls: RefCell::new(Vec::new()),
+            url_idx: Cell::new(0),
+            want_playing: Cell::new(false),
+            looping: Cell::new(true),
+            live: Cell::new(false),
+            started: Cell::new(false),
+            on_first_frame: RefCell::new(None),
+            on_error: RefCell::new(None),
+            on_eos: RefCell::new(None),
+            watch: RefCell::new(None),
+        });
+
+        if let Some(p) = &inner.paintable {
+            let weak = Rc::downgrade(&inner);
+            p.connect_invalidate_contents(move |_| {
+                if let Some(i) = weak.upgrade() {
+                    if !i.started.replace(true) {
+                        if let Some(cb) = i.on_first_frame.borrow().as_ref() {
+                            cb();
+                        }
+                    }
+                }
+            });
+        }
+
+        let bus = inner.playbin.bus().expect("bus");
+        let weak = Rc::downgrade(&inner);
+        let guard = bus
+            .add_watch_local(move |_, msg| {
+                let Some(i) = weak.upgrade() else { return glib::ControlFlow::Break };
+                Player(i).on_message(msg);
+                glib::ControlFlow::Continue
+            })
+            .expect("bus watch");
+        *inner.watch.borrow_mut() = Some(guard);
+        Player(inner)
+    }
+
+    fn on_message(&self, msg: &gst::Message) {
+        use gst::MessageView;
+        let i = &self.0;
+        match msg.view() {
+            MessageView::Eos(_) => {
+                if i.looping.get() && !i.live.get() {
+                    let _ = i.playbin.seek_simple(
+                        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                        gst::ClockTime::ZERO,
+                    );
+                }
+                if let Some(cb) = i.on_eos.borrow().as_ref() {
+                    cb();
+                }
+            }
+            MessageView::Error(e) => {
+                let text = e.error().to_string();
+                // Try the next CDN URL before giving up.
+                let next = i.url_idx.get() + 1;
+                let url = i.urls.borrow().get(next).cloned();
+                if let Some(url) = url {
+                    i.url_idx.set(next);
+                    let _ = i.playbin.set_state(gst::State::Null);
+                    i.playbin.set_property("uri", &url);
+                    self.apply_state();
+                } else if let Some(cb) = i.on_error.borrow().as_ref() {
+                    cb(&text);
+                }
+            }
+            MessageView::Buffering(b) => {
+                if i.live.get() {
+                    return;
+                }
+                if b.percent() < 100 {
+                    let _ = i.playbin.set_state(gst::State::Paused);
+                } else {
+                    self.apply_state();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_state(&self) {
+        let st = if self.0.want_playing.get() { gst::State::Playing } else { gst::State::Paused };
+        let _ = self.0.playbin.set_state(st);
+    }
+
+    pub fn paintable(&self) -> Option<gdk::Paintable> {
+        self.0.paintable.clone()
+    }
+
+    /// Load candidate URLs (tried in order on error) and preroll paused.
+    pub fn load(&self, urls: Vec<String>) {
+        let i = &self.0;
+        let _ = i.playbin.set_state(gst::State::Null);
+        i.started.set(false);
+        i.url_idx.set(0);
+        if let Some(u) = urls.first() {
+            i.playbin.set_property("uri", u);
+        }
+        *i.urls.borrow_mut() = urls;
+        if !i.urls.borrow().is_empty() {
+            self.apply_state();
+        }
+    }
+
+    pub fn has_media(&self) -> bool {
+        !self.0.urls.borrow().is_empty()
+    }
+
+    pub fn set_live(&self, live: bool) {
+        self.0.live.set(live);
+    }
+
+    pub fn set_looping(&self, l: bool) {
+        self.0.looping.set(l);
+    }
+
+    pub fn play(&self) {
+        self.0.want_playing.set(true);
+        if self.has_media() {
+            self.apply_state();
+        }
+    }
+
+    pub fn pause(&self) {
+        self.0.want_playing.set(false);
+        if self.has_media() {
+            self.apply_state();
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.0.want_playing.get()
+    }
+
+    pub fn restart(&self) {
+        self.seek(0.0);
+    }
+
+    pub fn set_muted(&self, m: bool) {
+        self.0.playbin.set_property("mute", m);
+    }
+
+    pub fn set_volume(&self, v: f64) {
+        self.0.playbin.set_property("volume", v.clamp(0.0, 1.0));
+    }
+
+    pub fn set_rate(&self, rate: f64) {
+        let Some(pos) = self.0.playbin.query_position::<gst::ClockTime>() else { return };
+        let _ = self.0.playbin.seek(
+            rate,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set,
+            pos,
+            gst::SeekType::None,
+            gst::ClockTime::NONE,
+        );
+    }
+
+    /// Seconds.
+    pub fn position(&self) -> f64 {
+        self.0
+            .playbin
+            .query_position::<gst::ClockTime>()
+            .map(|t| t.nseconds() as f64 / 1e9)
+            .unwrap_or(0.0)
+    }
+
+    /// Seconds (0 while unknown).
+    pub fn duration(&self) -> f64 {
+        self.0
+            .playbin
+            .query_duration::<gst::ClockTime>()
+            .map(|t| t.nseconds() as f64 / 1e9)
+            .unwrap_or(0.0)
+    }
+
+    pub fn seek(&self, secs: f64) {
+        let t = gst::ClockTime::from_nseconds((secs.max(0.0) * 1e9) as u64);
+        let _ = self
+            .0
+            .playbin
+            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, t);
+    }
+
+    pub fn on_first_frame(&self, f: impl Fn() + 'static) {
+        *self.0.on_first_frame.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn on_error(&self, f: impl Fn(&str) + 'static) {
+        *self.0.on_error.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn on_eos(&self, f: impl Fn() + 'static) {
+        *self.0.on_eos.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Stop and release pipeline resources. The player is unusable afterwards
+    /// until `load` is called again.
+    pub fn stop(&self) {
+        self.0.want_playing.set(false);
+        self.0.urls.borrow_mut().clear();
+        let _ = self.0.playbin.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.playbin.set_state(gst::State::Null);
+    }
+}

@@ -1,0 +1,310 @@
+//! Client for the `ttu-bridge` helper process (the offscreen tiktok.com
+//! webview). All methods must be used from the GTK main thread.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
+use std::time::Duration;
+
+use futures_channel::oneshot;
+use gtk::glib;
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// The page finished loading and can serve API calls.
+    Ready,
+    /// Login state changed (or was first learned).
+    Login(bool),
+    /// The bridge's (login) window was shown or hidden.
+    Window(bool),
+    /// An API response the page fetched on its own.
+    Captured { path: String, url: String, body: String },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MediaHeaders {
+    pub cookie: String,
+    pub user_agent: String,
+}
+
+type Reply = Result<(i64, String), String>;
+
+struct Inner {
+    stdin: RefCell<Option<ChildStdin>>,
+    child: RefCell<Option<Child>>,
+    next_id: Cell<u64>,
+    pending: RefCell<HashMap<u64, oneshot::Sender<Reply>>>,
+    ready: Cell<bool>,
+    ready_waiters: RefCell<Vec<oneshot::Sender<()>>>,
+    logged_in: Cell<Option<bool>>,
+    listeners: RefCell<Vec<Rc<dyn Fn(&Event)>>>,
+    debug: bool,
+}
+
+#[derive(Clone)]
+pub struct Bridge(Rc<Inner>);
+
+fn bridge_exe() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("TTU_BRIDGE") {
+        return p.into();
+    }
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            let p = dir.join("ttu-bridge");
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    "ttu-bridge".into()
+}
+
+impl Bridge {
+    pub fn spawn() -> Result<Bridge, String> {
+        let exe = bridge_exe();
+        let mut child = Command::new(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if std::env::var_os("TTU_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() })
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+
+        let (tx, rx) = async_channel::unbounded::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some(rest) = line.strip_prefix("@ttu ") {
+                    if tx.send_blocking(rest.to_string()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let inner = Rc::new(Inner {
+            stdin: RefCell::new(stdin),
+            child: RefCell::new(Some(child)),
+            next_id: Cell::new(1),
+            pending: RefCell::new(HashMap::new()),
+            ready: Cell::new(false),
+            ready_waiters: RefCell::new(Vec::new()),
+            logged_in: Cell::new(None),
+            listeners: RefCell::new(Vec::new()),
+            debug: std::env::var_os("TTU_DEBUG").is_some(),
+        });
+        let weak = Rc::downgrade(&inner);
+        glib::spawn_future_local(async move {
+            while let Ok(line) = rx.recv().await {
+                let Some(inner) = weak.upgrade() else { break };
+                Bridge(inner).dispatch(&line);
+            }
+            // Bridge died: fail everything outstanding.
+            if let Some(inner) = weak.upgrade() {
+                for (_, tx) in inner.pending.borrow_mut().drain() {
+                    let _ = tx.send(Err("bridge exited".into()));
+                }
+            }
+        });
+        Ok(Bridge(inner))
+    }
+
+    fn send(&self, v: Value) {
+        if let Some(stdin) = self.0.stdin.borrow_mut().as_mut() {
+            let _ = writeln!(stdin, "{v}");
+            let _ = stdin.flush();
+        }
+    }
+
+    fn emit(&self, ev: Event) {
+        let ls: Vec<_> = self.0.listeners.borrow().clone();
+        for l in ls {
+            l(&ev);
+        }
+    }
+
+    fn set_login(&self, v: bool) {
+        if self.0.logged_in.get() != Some(v) {
+            self.0.logged_in.set(Some(v));
+            self.emit(Event::Login(v));
+        }
+    }
+
+    fn dispatch(&self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            "resp" | "cookies" => {
+                let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(tx) = self.0.pending.borrow_mut().remove(&id) {
+                    let r = if ty == "cookies" {
+                        Ok((200, line.to_string()))
+                    } else if let Some(e) = v.get("error").and_then(Value::as_str) {
+                        Err(e.to_string())
+                    } else {
+                        Ok((
+                            v.get("status").and_then(Value::as_i64).unwrap_or(0),
+                            v.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+                        ))
+                    };
+                    let _ = tx.send(r);
+                }
+            }
+            "ready" => {
+                self.set_login(v.get("user").map(|u| u.is_object()).unwrap_or(false));
+                self.0.ready.set(true);
+                for w in self.0.ready_waiters.borrow_mut().drain(..) {
+                    let _ = w.send(());
+                }
+                self.emit(Event::Ready);
+            }
+            "page" => {
+                let finished = v.get("finished").and_then(Value::as_bool).unwrap_or(false);
+                if !finished {
+                    self.0.ready.set(false);
+                } else if let Some(l) = v.get("loggedIn").and_then(Value::as_bool) {
+                    self.set_login(l);
+                }
+            }
+            "window" => self.emit(Event::Window(v.get("visible").and_then(Value::as_bool).unwrap_or(false))),
+            "captured" => {
+                if self.0.debug {
+                    eprintln!(
+                        "[captured] {} ({} bytes)",
+                        v.get("url").and_then(Value::as_str).unwrap_or(""),
+                        v.get("body").and_then(Value::as_str).map(str::len).unwrap_or(0)
+                    );
+                }
+                self.emit(Event::Captured {
+                    path: v.get("path").and_then(Value::as_str).unwrap_or("").into(),
+                    url: v.get("url").and_then(Value::as_str).unwrap_or("").into(),
+                    body: v.get("body").and_then(Value::as_str).unwrap_or("").into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn subscribe(&self, f: impl Fn(&Event) + 'static) {
+        self.0.listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    pub fn logged_in(&self) -> bool {
+        self.0.logged_in.get().unwrap_or(false)
+    }
+
+    pub async fn wait_ready(&self) {
+        if self.0.ready.get() {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.0.ready_waiters.borrow_mut().push(tx);
+        let _ = rx.await;
+    }
+
+    async fn request(&self, mut cmd: Value) -> Reply {
+        self.wait_ready().await;
+        let id = self.0.next_id.get();
+        self.0.next_id.set(id + 1);
+        cmd["id"] = json!(id);
+        let (tx, rx) = oneshot::channel();
+        self.0.pending.borrow_mut().insert(id, tx);
+        self.send(cmd);
+        let weak = Rc::downgrade(&self.0);
+        glib::timeout_add_local_once(Duration::from_secs(25), move || {
+            if let Some(inner) = weak.upgrade() {
+                if let Some(tx) = inner.pending.borrow_mut().remove(&id) {
+                    let _ = tx.send(Err("timed out".into()));
+                }
+            }
+        });
+        rx.await.unwrap_or_else(|_| Err("bridge gone".into()))
+    }
+
+    async fn json_request(&self, cmd: Value) -> Result<Value, String> {
+        let what = cmd.get("path").and_then(Value::as_str).unwrap_or("?").to_string();
+        let (status, body) = self.request(cmd).await?;
+        if self.0.debug {
+            eprintln!("[api] {what} -> {status} ({} bytes)", body.len());
+        }
+        if body.trim().is_empty() {
+            return Err(format!("{what}: empty response (HTTP {status})"));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("{what}: bad JSON ({e})"))
+    }
+
+    /// Signed GET against www.tiktok.com through the page.
+    pub async fn get(&self, path: &str, params: Value) -> Result<Value, String> {
+        self.json_request(json!({"cmd": "call", "path": path, "params": params})).await
+    }
+
+    /// Signed POST; `params` go in the query string, `body` is form-encoded.
+    pub async fn post(&self, path: &str, params: Value, body: Value) -> Result<Value, String> {
+        self.json_request(json!({"cmd": "call", "path": path, "params": params, "method": "POST", "body": body}))
+            .await
+    }
+
+    /// Like `get` but against another host (e.g. https://webcast.tiktok.com).
+    pub async fn get_base(&self, base: &str, path: &str, params: Value) -> Result<Value, String> {
+        self.json_request(json!({"cmd": "call", "base": base, "path": path, "params": params})).await
+    }
+
+    /// Fetch a tiktok.com page and return its embedded rehydration JSON
+    /// (`__UNIVERSAL_DATA_FOR_REHYDRATION__.__DEFAULT_SCOPE__`).
+    pub async fn page_data(&self, path: &str) -> Result<Value, String> {
+        let (status, body) = self.request(json!({"cmd": "pagedata", "path": path})).await?;
+        if body.trim().is_empty() {
+            return Err(format!("{path}: no page data (HTTP {status})"));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("{path}: bad JSON ({e})"))
+    }
+
+    pub async fn media_headers(&self) -> MediaHeaders {
+        match self.request(json!({"cmd": "cookies"})).await {
+            Ok((_, line)) => {
+                let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                if let Some(l) = v.get("loggedIn").and_then(Value::as_bool) {
+                    self.set_login(l);
+                }
+                MediaHeaders {
+                    cookie: v.get("cookie").and_then(Value::as_str).unwrap_or("").into(),
+                    user_agent: v.get("ua").and_then(Value::as_str).unwrap_or("").into(),
+                }
+            }
+            Err(_) => MediaHeaders::default(),
+        }
+    }
+
+    /// Show the bridge's real browser window at `url` (login, messages, captcha).
+    pub fn show(&self, url: Option<&str>) {
+        if let Some(u) = url {
+            self.send(json!({"cmd": "navigate", "url": u}));
+        }
+        self.send(json!({"cmd": "show"}));
+    }
+
+    pub fn hide(&self) {
+        self.send(json!({"cmd": "hide"}));
+    }
+
+    pub fn navigate(&self, url: &str) {
+        self.0.ready.set(false);
+        self.send(json!({"cmd": "navigate", "url": url}));
+    }
+
+    pub fn shutdown(&self) {
+        self.send(json!({"cmd": "quit"}));
+        self.0.stdin.borrow_mut().take();
+        if let Some(mut c) = self.0.child.borrow_mut().take() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = c.kill();
+                let _ = c.wait();
+            });
+        }
+    }
+}

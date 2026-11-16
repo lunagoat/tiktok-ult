@@ -2,7 +2,8 @@
 //! drives over JSON lines on stdin/stdout.
 //!
 //! stdin  commands: {"cmd":"call","id":1,"path":"/api/..","params":{..},"method":"GET","body":..}
-//!                  {"cmd":"universal","id":2}   page's rehydration JSON
+//!                  {"cmd":"pagedata","id":2,"path":"/@user"}  a page's embedded hydration JSON
+//!                  {"cmd":"universal","id":2}   the loaded page's rehydration JSON
 //!                  {"cmd":"cookies","id":3}     cookie header for media requests
 //!                  {"cmd":"show"} {"cmd":"hide"} {"cmd":"navigate","url":".."}
 //!                  {"cmd":"eval","js":".."} {"cmd":"quit"}
@@ -163,6 +164,10 @@ fn main() {
                         if let Err(e) = webview.evaluate_script(&js) {
                             emit(&json!({"type": "resp", "id": id, "status": 0, "error": e.to_string()}));
                         }
+                    }
+                    "pagedata" => {
+                        let path = cmd.get("path").cloned().unwrap_or(Value::Null);
+                        let _ = webview.evaluate_script(&format!("window.__ttu&&window.__ttu.pagedata({id},{path})"));
                     }
                     "universal" => {
                         let _ = webview.evaluate_script(&format!("window.__ttu&&window.__ttu.universal({id})"));

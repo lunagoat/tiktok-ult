@@ -177,7 +177,24 @@
     }
   };
 
-  window.__ttu = { call, universal, state, fallbackTemplate };
+  // Fetch a tiktok.com page (same origin, with cookies) and return the JSON
+  // the server embedded for hydration.
+  const pagedata = async (id, path) => {
+    try {
+      const r = await nativeFetch(String(new URL(path, location.origin)), { credentials: 'include' });
+      const html = await r.text();
+      const m = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+      let body = '';
+      if (m) {
+        try { body = JSON.stringify(JSON.parse(m[1]).__DEFAULT_SCOPE__ || {}); } catch (e) {}
+      }
+      post({ type: 'resp', id, status: r.status, body });
+    } catch (e) {
+      post({ type: 'resp', id, status: 0, error: String(e) });
+    }
+  };
+
+  window.__ttu = { call, universal, pagedata, state, fallbackTemplate };
 
   const ready = () => {
     let ctx = {};
