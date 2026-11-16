@@ -69,15 +69,55 @@ fn bridge_exe() -> std::path::PathBuf {
     "ttu-bridge".into()
 }
 
+/// Directory of the Electron (Chromium) bridge, if present.
+fn electron_bridge_dir() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            candidates.push(dir.join("../lib/tiktok-ult/bridge-electron")); // installed
+            candidates.push(dir.join("../../bridge-electron")); // cargo target dir
+        }
+    }
+    if let Some(h) = dirs::home_dir() {
+        candidates.push(h.join(".local/lib/tiktok-ult/bridge-electron"));
+    }
+    candidates.into_iter().find(|d| d.join("main.js").exists())
+}
+
+fn in_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// The command that starts the bridge. The Chromium (Electron) engine is
+/// preferred because TikTok ignores likes/favourites sent from WebKitGTK;
+/// `TTU_ENGINE=webkit` or `=electron` forces one, `TTU_BRIDGE` a binary.
+fn bridge_command() -> (Command, String) {
+    let engine = std::env::var("TTU_ENGINE").unwrap_or_default();
+    if std::env::var_os("TTU_BRIDGE").is_none() && engine != "webkit" {
+        if let Some(dir) = electron_bridge_dir() {
+            if in_path("electron") {
+                let mut c = Command::new("electron");
+                c.arg(&dir).arg("--ozone-platform-hint=auto");
+                return (c, format!("electron {}", dir.display()));
+            }
+        }
+    }
+    let exe = bridge_exe();
+    let name = exe.display().to_string();
+    (Command::new(exe), name)
+}
+
 impl Bridge {
     pub fn spawn() -> Result<Bridge, String> {
-        let exe = bridge_exe();
-        let mut child = Command::new(&exe)
+        let (mut command, exe) = bridge_command();
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if std::env::var_os("TTU_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() })
             .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+            .map_err(|e| format!("cannot start {exe}: {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("no stdout")?;
 
