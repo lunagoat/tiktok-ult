@@ -69,17 +69,17 @@ fn bridge_exe() -> std::path::PathBuf {
     "ttu-bridge".into()
 }
 
-/// Directory of the Electron (Chromium) bridge, if present.
-fn electron_bridge_dir() -> Option<std::path::PathBuf> {
+/// Directory of a script-based bridge (`bridge-cdp`, `bridge-electron`).
+fn script_bridge_dir(name: &str) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(me) = std::env::current_exe() {
         if let Some(dir) = me.parent() {
-            candidates.push(dir.join("../lib/tiktok-ult/bridge-electron")); // installed
-            candidates.push(dir.join("../../bridge-electron")); // cargo target dir
+            candidates.push(dir.join("../lib/tiktok-ult").join(name)); // installed
+            candidates.push(dir.join("../..").join(name)); // cargo target dir
         }
     }
     if let Some(h) = dirs::home_dir() {
-        candidates.push(h.join(".local/lib/tiktok-ult/bridge-electron"));
+        candidates.push(h.join(".local/lib/tiktok-ult").join(name));
     }
     candidates.into_iter().find(|d| d.join("main.js").exists())
 }
@@ -90,14 +90,32 @@ fn in_path(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The command that starts the bridge. The Chromium (Electron) engine is
-/// preferred because TikTok ignores likes/favourites sent from WebKitGTK;
-/// `TTU_ENGINE=webkit` or `=electron` forces one, `TTU_BRIDGE` a binary.
+/// Chromium-family browsers the DevTools bridge can drive.
+const BROWSERS: &[&str] = &[
+    "helium-browser", "helium", "chromium", "google-chrome-stable", "google-chrome", "brave",
+    "brave-browser", "vivaldi", "vivaldi-stable", "microsoft-edge-stable",
+];
+
+/// The command that starts the bridge. Engines, in order of preference:
+///   browser  - an installed Chromium-family browser driven over DevTools
+///   electron - Electron's bundled Chromium
+///   webkit   - the built-in WebKitGTK bridge
+/// TikTok applies likes/favourites only from clients it trusts, which the
+/// embedded engines are not. `TTU_ENGINE` forces one; `TTU_BRIDGE` a binary.
 fn bridge_command() -> (Command, String) {
     let engine = std::env::var("TTU_ENGINE").unwrap_or_default();
-    if std::env::var_os("TTU_BRIDGE").is_none() && engine != "webkit" {
-        if let Some(dir) = electron_bridge_dir() {
-            if in_path("electron") {
+    let want = |e: &str| engine.is_empty() || engine == e;
+    if std::env::var_os("TTU_BRIDGE").is_none() {
+        if want("browser") && in_path("node") {
+            let has_browser = std::env::var_os("TTU_BROWSER").is_some() || BROWSERS.iter().any(|b| in_path(b));
+            if let (Some(dir), true) = (script_bridge_dir("bridge-cdp"), has_browser) {
+                let mut c = Command::new("node");
+                c.arg(dir.join("main.js"));
+                return (c, format!("node {}", dir.join("main.js").display()));
+            }
+        }
+        if want("electron") && in_path("electron") {
+            if let Some(dir) = script_bridge_dir("bridge-electron") {
                 let mut c = Command::new("electron");
                 c.arg(&dir).arg("--ozone-platform-hint=auto");
                 return (c, format!("electron {}", dir.display()));

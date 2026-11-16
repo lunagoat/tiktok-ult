@@ -10,6 +10,9 @@ for f in main.js preload.js package.json; do
   install -Dm644 "bridge-electron/$f" "$HOME/.local/lib/tiktok-ult/bridge-electron/$f"
 done
 install -Dm644 bridge/src/inject.js "$HOME/.local/lib/tiktok-ult/bridge-electron/inject.js"
+# Real-browser bridge (used when node and a Chromium-family browser exist).
+install -Dm644 bridge-cdp/main.js "$HOME/.local/lib/tiktok-ult/bridge-cdp/main.js"
+install -Dm644 bridge/src/inject.js "$HOME/.local/lib/tiktok-ult/bridge-cdp/inject.js"
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/io.github.tiktok_ult.desktop" <<DESKTOP
 [Desktop Entry]

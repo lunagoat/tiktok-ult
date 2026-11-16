@@ -13,6 +13,15 @@ const dataDir = path.join(
   'tiktok-ult', 'electron');
 app.setPath('userData', dataDir);
 app.setName('tiktok-ult');
+// Identify as plain Chrome (drop the app and Electron tokens). TikTok accepts
+// reads from an "Electron" client but silently discards likes/favourites.
+// TTU_HONEST_UA=1 keeps Electron's own user agent.
+if (!process.env.TTU_HONEST_UA) {
+  app.userAgentFallback = app.userAgentFallback
+    .replace(/ tiktok-ult\/\S+/i, '')
+    .replace(/ Electron\/\S+/, '')
+    .replace(/Chrome\/(\d+)\.\S+/, 'Chrome/$1.0.0.0');
+}
 
 const emit = (o) => process.stdout.write('@ttu ' + (typeof o === 'string' ? o : JSON.stringify(o)) + '\n');
 
