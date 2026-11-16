@@ -25,7 +25,6 @@ use gtk::prelude::*;
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 const HOME: &str = "https://www.tiktok.com/foryou";
-const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
 enum Ev {
     Cmd(Value),
@@ -68,9 +67,13 @@ fn main() {
     let mut ctx = WebContext::new(Some(data_dir));
     let p_ipc = event_loop.create_proxy();
     let p_page = event_loop.create_proxy();
-    let webview = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_url(HOME)
-        .with_user_agent(UA)
+    // Keep WebKitGTK's own user agent by default: TikTok cross-checks it
+    // against the engine and silently returns empty lists for a spoofed one.
+    let mut builder = WebViewBuilder::new_with_web_context(&mut ctx).with_url(HOME);
+    if let Ok(ua) = std::env::var("TTU_UA") {
+        builder = builder.with_user_agent(&ua);
+    }
+    let webview = builder
         .with_autoplay(false)
         .with_devtools(std::env::var_os("TTU_DEVTOOLS").is_some())
         .with_initialization_script(include_str!("inject.js"))
@@ -111,6 +114,13 @@ fn main() {
             settings.set_javascript_can_open_windows_automatically(true);
         }
     }
+    let real_ua = {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        WebViewExt::settings(&webview.webview())
+            .and_then(|s| s.user_agent())
+            .map(|g| g.to_string())
+            .unwrap_or_default()
+    };
     offscreen.show_all();
 
     let set_shown = {
@@ -203,7 +213,7 @@ fn main() {
                     }
                     "cookies" => {
                         let (header, logged_in) = cookie_header(&webview);
-                        emit(&json!({"type": "cookies", "id": id, "cookie": header, "loggedIn": logged_in, "ua": UA}));
+                        emit(&json!({"type": "cookies", "id": id, "cookie": header, "loggedIn": logged_in, "ua": real_ua}));
                     }
                     "show" => set_shown(&webview, &window, true),
                     "hide" => set_shown(&webview, &window, false),

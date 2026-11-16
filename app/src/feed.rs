@@ -988,12 +988,13 @@ impl VideoPage {
             it.stats.saves += if it.saved { 1 } else { -1 };
             (it.id.clone(), it.saved)
         };
+        let sec = self.item.borrow().author.sec_uid.clone();
         self.refresh_counts();
         self.store();
         let w = Rc::downgrade(self);
         let bridge = self.ctx.bridge.clone();
         glib::spawn_future_local(async move {
-            let r = crate::api::save(&bridge, &id, on).await;
+            let r = crate::api::save(&bridge, &id, &sec, on).await;
             let Some(p) = w.upgrade() else { return };
             match r {
                 Ok(()) => p.ctx.toast(if on { "Added to Favourites" } else { "Removed from Favourites" }),

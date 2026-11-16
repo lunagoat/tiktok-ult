@@ -34,8 +34,7 @@ pub async fn list(bridge: &Bridge, item: &str, cursor: &str) -> Result<Page, Str
         .get(
             "/api/comment/list/",
             json!({
-                "aweme_id": item, "count": 20, "cursor": cursor, "current_region": "US",
-                "enter_from": "tiktok_web", "is_non_personalized": false, "fromWeb": 1,
+                "aweme_id": item, "count": 20, "cursor": cursor, "from_page": "video",
             }),
         )
         .await?;

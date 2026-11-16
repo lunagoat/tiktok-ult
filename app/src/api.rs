@@ -68,18 +68,20 @@ pub async fn like(b: &Bridge, item_id: &str, on: bool) -> Result<(), String> {
     let v = b
         .post(
             "/api/commit/item/digg/",
-            json!({"aweme_id": item_id, "type": if on { 1 } else { 0 }}),
+            json!({"aweme_id": item_id, "type": if on { 1 } else { 0 }, "from_page": "video"}),
             Value::Null,
         )
         .await?;
     check(&v)
 }
 
-pub async fn save(b: &Bridge, item_id: &str, on: bool) -> Result<(), String> {
+/// `author_sec_uid` is the post author's secUid (the site sends it along).
+/// NOTE: requests succeed, but the effect on the favourites list is unverified.
+pub async fn save(b: &Bridge, item_id: &str, author_sec_uid: &str, on: bool) -> Result<(), String> {
     let v = b
         .post(
             "/api/item/collect/",
-            json!({"aweme_id": item_id, "itemId": item_id, "type": if on { 1 } else { 0 }}),
+            json!({"itemId": item_id, "secUid": author_sec_uid, "action": if on { 1 } else { 2 }, "from_page": "video"}),
             Value::Null,
         )
         .await?;

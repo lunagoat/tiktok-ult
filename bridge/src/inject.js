@@ -115,6 +115,20 @@
   const hookedFetch = function (input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || String(input);
     const own = init && init.__ttu;
+    try {
+      const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      if (method !== 'GET' && isApi(url)) {
+        const h = {};
+        const src = (init && init.headers) || (input && input.headers);
+        if (src) {
+          if (typeof src.forEach === 'function') src.forEach((v, k) => { h[k] = v; });
+          else Object.assign(h, src);
+        }
+        state.csrfSeen = h['tt-csrf-token'] || h['x-secsdk-csrf-token'] || state.csrfSeen;
+        post({ type: 'request', via: 'fetch', method, url: String(url), headers: h,
+               body: init && typeof init.body === 'string' ? init.body.slice(0, 2000) : null });
+      }
+    } catch (e) {}
     const p = nativeFetch.apply(this, arguments);
     if (!own && isApi(url)) {
       p.then((r) => {
@@ -130,12 +144,26 @@
   // ---- XHR hook ----
   const xo = XMLHttpRequest.prototype.open;
   const xs = XMLHttpRequest.prototype.send;
+  const xh = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__ttuUrl = url;
+    this.__ttuMethod = String(method || 'GET').toUpperCase();
+    this.__ttuHeaders = {};
     return xo.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    try { (this.__ttuHeaders = this.__ttuHeaders || {})[k] = v; } catch (e) {}
+    return xh.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function () {
     const url = this.__ttuUrl;
+    try {
+      if (url && isApi(url) && this.__ttuMethod && this.__ttuMethod !== 'GET') {
+        const b = arguments[0];
+        post({ type: 'request', via: 'xhr', method: this.__ttuMethod, url: String(url), headers: this.__ttuHeaders || {},
+               body: typeof b === 'string' ? b.slice(0, 2000) : null });
+      }
+    } catch (e) {}
     if (url && isApi(url)) {
       this.addEventListener('load', () => {
         try {
@@ -162,6 +190,18 @@
         headers: Object.assign({}, req.headers || {}),
         __ttu: true,
       };
+      if (init.method !== 'GET' && !init.headers['tt-csrf-token']) {
+        // Write requests need the page's CSRF token.
+        let tok = state.csrfSeen || '';
+        if (!tok) {
+          try {
+            const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+            tok = JSON.parse(el.textContent).__DEFAULT_SCOPE__['webapp.app-context'].csrfToken || '';
+          } catch (e) {}
+        }
+        if (tok) init.headers['tt-csrf-token'] = tok;
+        if (!init.headers['content-type']) init.headers['content-type'] = 'application/x-www-form-urlencoded';
+      }
       if (req.body != null) {
         if (typeof req.body === 'string') {
           init.body = req.body;
