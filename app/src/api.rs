@@ -72,14 +72,9 @@ pub async fn like(b: &Bridge, item_id: &str, on: bool) -> Result<(), String> {
             Value::Null,
         )
         .await?;
-    check(&v)?;
-    // `is_digg` is 0 once the post is liked. TikTok sometimes answers
-    // "success" while silently dropping the like (new or rate-limited
-    // accounts); report that instead of showing a like that is not there.
-    if on && v.get("is_digg").and_then(Value::as_i64) == Some(1) {
-        return Err("TikTok accepted the request but did not apply the like".into());
-    }
-    Ok(())
+    // The response's `is_digg` flag does not reliably say whether the like
+    // was applied, so it is not used.
+    check(&v)
 }
 
 /// `author_sec_uid` is the post author's secUid (the site sends it along).
