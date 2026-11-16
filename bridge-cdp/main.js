@@ -3,23 +3,33 @@
 // browser (Helium, Chromium, Chrome, ...) through the DevTools protocol, with
 // its own profile. Same JSON-lines protocol as the other bridges.
 //
-// Hidden mode runs the browser without any window (--ozone-platform=headless,
-// which is the full browser, not "headless mode"). Because one profile can
-// only be open in one browser process, "show" restarts the browser with a
-// visible app-style window and "hide" restarts it hidden again.
+// Design rule: leave NO footprint in the page. TikTok stops applying likes,
+// favourites and follows for a browser profile whose pages look instrumented
+// or automated, and keeps distrusting it afterwards. So this bridge
+//   - injects nothing (no init script, no wrapped fetch/XHR, no bindings),
+//   - learns request parameters from DevTools network events (outside the page),
+//   - only ever asks the page to run its own, untouched `fetch`,
+//   - uses a fixed debugging port (an auto-chosen port 0 makes the browser
+//     report navigator.webdriver = true) and does not enable the Runtime domain.
+//
+// Hidden mode runs the browser with no window (--ozone-platform=headless: the
+// full browser, not "headless mode"). One profile can only be open in one
+// browser process, so "show" restarts it as an ordinary visible window with
+// no DevTools at all, and closing that window restarts the hidden one.
 'use strict';
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
 
 const HOME = 'https://www.tiktok.com/foryou';
-const dataDir = path.join(
+const dataDir = process.env.TTU_PROFILE || path.join(
   process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'tiktok-ult', 'browser');
 fs.mkdirSync(dataDir, { recursive: true });
 
-const emit = (o) => process.stdout.write('@ttu ' + (typeof o === 'string' ? o : JSON.stringify(o)) + '\n');
+const emit = (o) => process.stdout.write('@ttu ' + JSON.stringify(o) + '\n');
 const log = (...a) => process.stderr.write('ttu-bridge: ' + a.join(' ') + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,22 +46,48 @@ function findBrowser() {
   return null;
 }
 
-const injectSrc = (() => {
-  for (const f of [path.join(__dirname, 'inject.js'), path.join(__dirname, '..', 'bridge', 'src', 'inject.js')]) {
-    if (fs.existsSync(f)) return fs.readFileSync(f, 'utf8');
-  }
-  throw new Error('inject.js not found');
-})();
-const PRELUDE = 'window.ipc={postMessage:(s)=>{try{window.__ttuPost(String(s))}catch(e){}}};\n';
+const freePort = () => new Promise((resolve, reject) => {
+  const s = net.createServer();
+  s.on('error', reject);
+  s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+});
+
+// ---------------------------------------------------------------- state
 
 let child = null;      // browser process
-let ws = null;         // DevTools connection
+let ws = null;         // DevTools connection (hidden mode only)
 let session = null;    // attached page session id
 let visible = false;
 let nextId = 1;
 const pending = new Map();
 let quitting = false;
 let generation = 0;
+let pauseTimer = null;
+
+// Learned from the page's own requests, seen through DevTools.
+const COMMON_KEYS = [
+  'WebIdLastTime', 'aid', 'app_language', 'app_name', 'browser_language', 'browser_name',
+  'browser_online', 'browser_platform', 'browser_version', 'channel', 'cookie_enabled',
+  'data_collection_enabled', 'device_id', 'device_platform', 'focus_state', 'history_len',
+  'is_fullscreen', 'is_page_visible', 'language', 'odinId', 'os', 'priority_region', 'referer',
+  'region', 'screen_height', 'screen_width', 'tz_name', 'user_is_login', 'webcast_language',
+];
+let learned = {};
+let learnedCsrf = '';
+
+function learn(urlStr, headers) {
+  try {
+    const u = new URL(urlStr);
+    if (!/(^|\.)tiktok\.com$/.test(u.hostname)) return;
+    const t = headers && (headers['tt-csrf-token'] || headers['Tt-Csrf-Token']);
+    if (t) learnedCsrf = t;
+    if (u.searchParams.get('aid') !== '1988' || !u.searchParams.get('device_id')) return;
+    for (const k of COMMON_KEYS) {
+      const v = u.searchParams.get(k);
+      if (v !== null) learned[k] = v;
+    }
+  } catch (e) {}
+}
 
 function cdp(method, params = {}, sess = session) {
   return new Promise((resolve, reject) => {
@@ -62,6 +98,16 @@ function cdp(method, params = {}, sess = session) {
     if (sess) msg.sessionId = sess;
     ws.send(JSON.stringify(msg));
   });
+}
+
+/// Evaluate an expression in the page and return its (awaited) value.
+async function pageEval(expression, timeoutMs = 30000) {
+  const r = await Promise.race([
+    cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }),
+    sleep(timeoutMs).then(() => { throw new Error('timed out'); }),
+  ]);
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || 'script error');
+  return r.result ? r.result.value : undefined;
 }
 
 async function cookieState() {
@@ -76,23 +122,106 @@ async function cookieState() {
   }
 }
 
+// ------------------------------------------------- scripts run in the page
+// Plain function bodies; they only read page data and call the page's fetch.
+
+const CTX = `(() => { try { return JSON.parse(document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__').textContent).__DEFAULT_SCOPE__['webapp.app-context'] || {}; } catch (e) { return {}; } })()`;
+
+const readyScript = `(() => { const ctx = ${CTX}; return JSON.stringify({ url: location.href, user: ctx.user || null, region: ctx.region || null }); })()`;
+
+function callScript(req) {
+  return `(async () => {
+    const req = ${JSON.stringify(req)}, learned = ${JSON.stringify(learned)}, learnedCsrf = ${JSON.stringify(learnedCsrf)};
+    const ctx = ${CTX};
+    const lang = ctx.language || navigator.language || 'en';
+    const common = req.raw ? {} : Object.assign({
+      WebIdLastTime: String(ctx.webIdCreatedTime || Math.floor(Date.now() / 1000)),
+      aid: '1988', app_language: lang, app_name: 'tiktok_web',
+      browser_language: navigator.language, browser_name: 'Mozilla', browser_online: 'true',
+      browser_platform: navigator.platform, browser_version: navigator.userAgent.replace(/^Mozilla\\//, ''),
+      channel: 'tiktok_web', cookie_enabled: 'true', data_collection_enabled: 'true',
+      device_id: String(ctx.wid || ''), device_platform: 'web_pc', focus_state: 'true',
+      history_len: '3', is_fullscreen: 'false', is_page_visible: 'true', language: lang,
+      odinId: String(ctx.odinId || ''), os: 'linux', priority_region: '', referer: '',
+      region: ctx.region || 'US', screen_height: String(screen.height), screen_width: String(screen.width),
+      tz_name: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      user_is_login: ctx.user ? 'true' : 'false', webcast_language: lang, from_page: 'fyp',
+    }, learned);
+    const qs = new URLSearchParams(common);
+    for (const [k, v] of Object.entries(req.params || {})) qs.set(k, String(v));
+    for (const k of ['X-Bogus', 'X-Gnarly', '_signature', 'msToken']) qs.delete(k);
+    const q = qs.toString();
+    const url = (req.base || 'https://www.tiktok.com') + req.path + (q ? '?' + q : '');
+    const init = { method: req.method || 'GET', credentials: 'include', headers: Object.assign({}, req.headers || {}) };
+    if (init.method !== 'GET') {
+      const tok = learnedCsrf || ctx.csrfToken || '';
+      if (tok && !init.headers['tt-csrf-token']) init.headers['tt-csrf-token'] = tok;
+      if (!init.headers['content-type']) init.headers['content-type'] = 'application/x-www-form-urlencoded';
+    }
+    if (req.body != null) {
+      init.body = typeof req.body === 'string' ? req.body : new URLSearchParams(req.body).toString();
+    }
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 24000);
+    init.signal = ctl.signal;
+    try {
+      const r = await fetch(url, init);
+      const body = await r.text();
+      return JSON.stringify({ status: r.status, body });
+    } finally { clearTimeout(timer); }
+  })().catch((e) => JSON.stringify({ status: 0, error: String(e) }))`;
+}
+
+function pageDataScript(p) {
+  return `(async () => {
+    const r = await fetch(String(new URL(${JSON.stringify(p)}, location.origin)), { credentials: 'include' });
+    const html = await r.text();
+    const m = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\\s\\S]*?)<\\/script>/);
+    let body = '';
+    if (m) { try { body = JSON.stringify(JSON.parse(m[1]).__DEFAULT_SCOPE__ || {}); } catch (e) {} }
+    return JSON.stringify({ status: r.status, body });
+  })().catch((e) => JSON.stringify({ status: 0, error: String(e) }))`;
+}
+
+const universalScript = `(() => { const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__'); return JSON.stringify({ status: 200, body: el ? el.textContent : '{}' }); })()`;
+
+// The hidden page is only a session host; keep its own feed from playing.
+const pauseScript = `document.querySelectorAll('video,audio').forEach((m) => { try { if (!m.paused) m.pause(); } catch (e) {} })`;
+
+/// Run a script that resolves to JSON {status, body|error} and report it.
+function answer(id, script) {
+  pageEval(script)
+    .then((out) => {
+      let o = null;
+      try { o = JSON.parse(out); } catch (e) {}
+      if (!o) return emit({ type: 'resp', id, status: 0, error: 'no result from page' });
+      if (o.error) emit({ type: 'resp', id, status: 0, error: o.error });
+      else emit({ type: 'resp', id, status: o.status, body: o.body });
+    })
+    .catch((e) => emit({ type: 'resp', id, status: 0, error: e.message }));
+}
+
+// --------------------------------------------------------------- browser
+
 function onEvent(msg) {
   if (msg.sessionId !== session) return;
   switch (msg.method) {
-    case 'Runtime.bindingCalled':
-      if (msg.params.name === '__ttuPost') emit(msg.params.payload);
-      break;
-    case 'Page.frameStartedLoading':
+    case 'Network.requestWillBeSent':
+      learn(msg.params.request.url, msg.params.request.headers);
       break;
     case 'Page.frameNavigated':
       if (!msg.params.frame.parentId) emit({ type: 'page', finished: false, url: msg.params.frame.url });
       break;
     case 'Page.loadEventFired':
       (async () => {
+        const gen = generation;
         const s = await cookieState();
-        let url = '';
-        try { url = (await cdp('Runtime.evaluate', { expression: 'location.href', returnByValue: true })).result.value; } catch (e) {}
-        emit({ type: 'page', finished: true, url, loggedIn: s.loggedIn });
+        await sleep(400);
+        if (gen !== generation) return;
+        let info = {};
+        try { info = JSON.parse(await pageEval(readyScript, 8000)); } catch (e) {}
+        emit({ type: 'page', finished: true, url: info.url || '', loggedIn: s.loggedIn });
+        emit({ type: 'ready', url: info.url || '', user: info.user || null, region: info.region || null, signer: true });
       })();
       break;
   }
@@ -102,29 +231,26 @@ async function startBrowser(show, url) {
   const gen = ++generation;
   const exe = findBrowser();
   if (!exe) throw new Error('no Chromium-family browser found (set TTU_BROWSER)');
-  const portFile = path.join(dataDir, 'DevToolsActivePort');
-  try { fs.unlinkSync(portFile); } catch (e) {}
   const args = [
-    `--user-data-dir=${dataDir}`, '--no-first-run',
-    '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble',
-    '--password-store=basic',
+    `--user-data-dir=${dataDir}`, '--no-first-run', '--no-default-browser-check',
+    '--disable-session-crashed-bubble', '--hide-crash-restore-bubble',
   ];
+  let port = 0;
   if (show) {
-    // The interactive window is a completely ordinary browser launch: no
-    // DevTools port and nothing injected. Sign-in providers (Google, and
-    // TikTok's own checks) refuse browsers that are under remote control.
-    // We simply wait for the user to close it.
+    // An ordinary browser window: no DevTools, nothing attached. Sign-in
+    // providers refuse remotely controlled browsers. We wait for it to close.
     args.push('--window-size=480,820', `--app=${url || HOME}`);
   } else {
-    args.push('--remote-debugging-port=0', '--ozone-platform=headless', '--window-size=1280,900',
-      '--mute-audio', 'about:blank');
+    port = await freePort();
+    args.push(`--remote-debugging-port=${port}`, '--ozone-platform=headless',
+      '--window-size=1280,900', '--mute-audio', 'about:blank');
   }
   visible = show;
   child = spawn(exe, args, { stdio: ['ignore', 'ignore', process.env.TTU_DEBUG ? 'inherit' : 'ignore'] });
   const mine = child;
   child.on('exit', () => {
     if (quitting || gen !== generation) return;
-    // The user closed the visible window (or the browser died): go back to hidden.
+    // The user closed the visible window (or the browser died): back to hidden.
     if (mine === child) {
       child = null;
       if (visible) emit({ type: 'window', visible: false });
@@ -137,13 +263,12 @@ async function startBrowser(show, url) {
     return;
   }
 
-  // Wait for the DevTools endpoint.
   let endpoint = null;
   for (let i = 0; i < 150 && !endpoint; i++) {
     await sleep(100);
     try {
-      const [port, wsPath] = fs.readFileSync(portFile, 'utf8').trim().split('\n');
-      if (port && wsPath) endpoint = `ws://127.0.0.1:${port}${wsPath}`;
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`);
+      endpoint = (await r.json()).webSocketDebuggerUrl;
     } catch (e) {}
   }
   if (!endpoint) throw new Error('browser did not expose DevTools');
@@ -161,7 +286,6 @@ async function startBrowser(show, url) {
   };
   ws.onclose = () => { for (const p of pending.values()) p.reject(new Error('closed')); pending.clear(); };
 
-  // Attach to the page and instrument it before any page script runs.
   session = null;
   let target = null;
   for (let i = 0; i < 50 && !target; i++) {
@@ -172,15 +296,15 @@ async function startBrowser(show, url) {
   if (!target) throw new Error('no page target');
   session = (await cdp('Target.attachToTarget', { targetId: target.targetId, flatten: true }, null)).sessionId;
   await cdp('Page.enable');
-  await cdp('Runtime.enable');
   await cdp('Network.enable');
-  await cdp('Runtime.addBinding', { name: '__ttuPost' });
-  await cdp('Page.addScriptToEvaluateOnNewDocument', { source: PRELUDE + injectSrc });
   await cdp('Page.navigate', { url: url || HOME });
+  clearInterval(pauseTimer);
+  pauseTimer = setInterval(() => { if (!visible && session) pageEval(pauseScript, 3000).catch(() => {}); }, 4000);
 }
 
 async function stopBrowser() {
   generation++;
+  clearInterval(pauseTimer);
   const c = child;
   child = null;
   if (ws) {
@@ -201,7 +325,7 @@ async function restart(show, url) {
   await startBrowser(show, url);
 }
 
-const evalJs = (expression) => cdp('Runtime.evaluate', { expression, awaitPromise: false }).catch(() => {});
+// -------------------------------------------------------------- commands
 
 let pendingUrl = null;
 async function handle(cmd) {
@@ -214,18 +338,18 @@ async function handle(cmd) {
   }
   switch (cmd.cmd) {
     case 'call':
-      await evalJs(`window.__ttu&&window.__ttu.call(${JSON.stringify(id)},${JSON.stringify(cmd)})`);
+      answer(id, callScript(cmd));
       break;
     case 'pagedata':
-      await evalJs(`window.__ttu&&window.__ttu.pagedata(${JSON.stringify(id)},${JSON.stringify(cmd.path || '/')})`);
+      answer(id, pageDataScript(cmd.path || '/'));
       break;
     case 'universal':
-      await evalJs(`window.__ttu&&window.__ttu.universal(${JSON.stringify(id)})`);
+      answer(id, universalScript);
       break;
     case 'cookies': {
       const s = await cookieState();
       let ua = '';
-      try { ua = (await cdp('Runtime.evaluate', { expression: 'navigator.userAgent', returnByValue: true })).result.value; } catch (e) {}
+      try { ua = await pageEval('navigator.userAgent', 5000); } catch (e) {}
       emit({ type: 'cookies', id, cookie: s.cookie, loggedIn: s.loggedIn, ua });
       break;
     }
@@ -250,14 +374,21 @@ async function handle(cmd) {
     case 'reset':
       pendingUrl = null;
       if (visible) break;
+      learned = {}; learnedCsrf = '';
       try {
         await cdp('Network.clearBrowserCookies');
         await Promise.race([cdp('Storage.clearDataForOrigin', { origin: 'https://www.tiktok.com', storageTypes: 'all' }), sleep(3000)]);
       } catch (e) {}
       await cdp('Page.navigate', { url: HOME }).catch(() => {});
       break;
+    case 'exec':
+      // Debug aid: evaluate an expression and return its value as the body.
+      pageEval(String(cmd.js), 15000)
+        .then((v) => emit({ type: 'resp', id, status: 200, body: typeof v === 'string' ? v : JSON.stringify(v) }))
+        .catch((e) => emit({ type: 'resp', id, status: 0, error: e.message }));
+      break;
     case 'eval':
-      if (typeof cmd.js === 'string' && !visible) await evalJs(cmd.js);
+      if (typeof cmd.js === 'string' && !visible) pageEval(cmd.js, 10000).catch(() => {});
       break;
     case 'quit':
       await shutdown();
@@ -267,7 +398,8 @@ async function handle(cmd) {
   }
 }
 
-// Commands run strictly in order; `lookahead` peeks at what is queued next.
+// Commands run in order (API calls themselves do not block the queue);
+// `lookahead` peeks at what is queued next.
 const backlog = [];
 const lookahead = (name) => backlog.length > 0 && backlog[0].cmd === name;
 let busy = false;
