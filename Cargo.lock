@@ -3069,6 +3069,7 @@ dependencies = [
  "gtk4",
  "image",
  "libadwaita",
+ "libc",
  "serde",
  "serde_json",
  "ureq",
@@ -3218,6 +3219,7 @@ dependencies = [
  "gtk",
  "serde_json",
  "tao",
+ "webkit2gtk",
  "wry",
 ]
 

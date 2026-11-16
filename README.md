@@ -12,7 +12,10 @@ A native, phone-style TikTok client for Linux, written in Rust.
 ## Build and run
 
     cargo run --release -p tiktok-ult      # needs target/release/ttu-bridge: cargo build --release first
-    ./install.sh                           # installs to ~/.local/bin + a launcher
+    ./install.sh                           # installs ~/.local/bin/tiktok-ult + a launcher
+
+Run from a terminal, `tiktok-ult` detaches and gives the prompt back
+(`TTU_FOREGROUND=1` keeps it attached).
 
 Requirements (Arch names): `gtk4 libadwaita webkit2gtk-4.1 gstreamer
 gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ffmpeg`.

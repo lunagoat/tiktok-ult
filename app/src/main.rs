@@ -45,6 +45,7 @@ fn main() -> glib::ExitCode {
     if args.len() >= 3 && ["--api", "--post", "--page"].contains(&args[1].as_str()) {
         return debug_call(&args);
     }
+    detach_from_terminal();
     player::init();
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| {
@@ -55,6 +56,38 @@ fn main() -> glib::ExitCode {
         build_ui(app);
     });
     app.run_with_args::<&str>(&[])
+}
+
+/// When started from a terminal, relaunch in a new session with no ties to
+/// it and return the prompt immediately. Set TTU_FOREGROUND (or TTU_DEBUG /
+/// TTU_TEST) to stay attached.
+fn detach_from_terminal() {
+    use std::io::IsTerminal;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    if ["TTU_FOREGROUND", "TTU_DEBUG", "TTU_TEST"].iter().any(|k| std::env::var_os(k).is_some()) {
+        return;
+    }
+    if !(std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal()) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env("TTU_FOREGROUND", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches no shared state.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    if cmd.spawn().is_ok() {
+        std::process::exit(0);
+    }
 }
 
 fn debug_call(args: &[String]) -> glib::ExitCode {

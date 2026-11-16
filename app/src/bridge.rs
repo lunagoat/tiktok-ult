@@ -51,12 +51,19 @@ fn bridge_exe() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("TTU_BRIDGE") {
         return p.into();
     }
+    // Next to the app (cargo builds), or in ../lib/tiktok-ult (installed).
     if let Ok(me) = std::env::current_exe() {
         if let Some(dir) = me.parent() {
-            let p = dir.join("ttu-bridge");
-            if p.exists() {
-                return p;
+            for p in [dir.join("ttu-bridge"), dir.join("../lib/tiktok-ult/ttu-bridge")] {
+                if p.exists() {
+                    return p;
+                }
             }
+        }
+    }
+    if let Some(p) = dirs::home_dir().map(|h| h.join(".local/lib/tiktok-ult/ttu-bridge")) {
+        if p.exists() {
+            return p;
         }
     }
     "ttu-bridge".into()

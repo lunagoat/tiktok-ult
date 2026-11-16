@@ -22,7 +22,7 @@ use tao::{
     window::WindowBuilder,
 };
 use gtk::prelude::*;
-use wry::{PageLoadEvent, WebContext, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 const HOME: &str = "https://www.tiktok.com/foryou";
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -74,6 +74,29 @@ fn main() {
         .with_autoplay(false)
         .with_devtools(std::env::var_os("TTU_DEVTOOLS").is_some())
         .with_initialization_script(include_str!("inject.js"))
+        // Popups (e.g. "Continue with Google") get a real, related webview in
+        // their own window so the OAuth flow can talk back to its opener.
+        .with_new_window_req_handler(|_url, features| {
+            use webkit2gtk::WebViewExt;
+            let opener = features.opener.webview;
+            let popup = webkit2gtk::WebView::with_related_view(&opener);
+            if let Some(settings) = WebViewExt::settings(&opener) {
+                popup.set_settings(&settings);
+            }
+            let win = gtk::Window::new(gtk::WindowType::Toplevel);
+            win.set_title("Sign in — tiktok-ult");
+            let (w, h) = features
+                .size
+                .map(|s| (s.width as i32, s.height as i32))
+                .filter(|(w, h)| *w >= 300 && *h >= 300)
+                .unwrap_or((520, 720));
+            win.set_default_size(w, h);
+            win.add(&popup);
+            let w2 = win.clone();
+            popup.connect_close(move |_| w2.close());
+            popup.connect_ready_to_show(move |_| win.show_all());
+            NewWindowResponse::Create { webview: popup }
+        })
         .with_ipc_handler(move |req| {
             let _ = p_ipc.send_event(Ev::Ipc(req.into_body()));
         })
@@ -82,6 +105,12 @@ fn main() {
         })
         .build_gtk(&offscreen)
         .expect("webview");
+    {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(settings) = WebViewExt::settings(&webview.webview()) {
+            settings.set_javascript_can_open_windows_automatically(true);
+        }
+    }
     offscreen.show_all();
 
     let set_shown = {

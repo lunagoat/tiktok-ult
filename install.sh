@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")"
 cargo build --release
 install -Dm755 target/release/tiktok-ult "$HOME/.local/bin/tiktok-ult"
-install -Dm755 target/release/ttu-bridge "$HOME/.local/bin/ttu-bridge"
+install -Dm755 target/release/ttu-bridge "$HOME/.local/lib/tiktok-ult/ttu-bridge"
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/io.github.tiktok_ult.desktop" <<DESKTOP
 [Desktop Entry]
