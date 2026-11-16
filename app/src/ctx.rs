@@ -62,7 +62,17 @@ impl Ctx {
     }
 
     pub fn start_login(&self) {
+        // Start from a clean slate: leftovers of an expired session make
+        // TikTok's login page bounce ("already logged in").
+        if !self.logged_in() {
+            self.bridge.reset_session();
+        }
         self.bridge.show(Some("https://www.tiktok.com/login"));
+    }
+
+    pub fn log_out(&self) {
+        self.bridge.reset_session();
+        self.toast("Logged out");
     }
 
     /// Push a page onto the navigation stack.

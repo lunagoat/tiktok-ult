@@ -227,6 +227,11 @@ fn main() {
                             let _ = webview.evaluate_script(js);
                         }
                     }
+                    "reset" => {
+                        // Drop the whole session and start over.
+                        let _ = webview.clear_all_browsing_data();
+                        let _ = webview.load_url(HOME);
+                    }
                     "quit" => *control_flow = ControlFlow::Exit,
                     other => eprintln!("ttu-bridge: unknown cmd {other:?}"),
                 }

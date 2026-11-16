@@ -5,6 +5,7 @@ const { ipcRenderer } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
+if (process.env.TTU_NOINJECT) return;
 window.ipc = { postMessage: (s) => ipcRenderer.send('ttu', String(s)) };
 try {
   const candidates = [

@@ -640,7 +640,7 @@ fn setup_more_menu(
         let logout_btn = menu_action_btn(&pop, "close", "Log out", {
             let c = ctx.clone();
             move || {
-                c.bridge.show(Some("https://www.tiktok.com/logout"));
+                c.log_out();
             }
         });
         vbox.append(&logout_btn);

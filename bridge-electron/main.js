@@ -123,6 +123,28 @@ async function handle(cmd) {
     case 'hide':
       hideWindow();
       break;
+    case 'reset':
+      // Drop the whole session (cookies, storage, caches) and start over.
+      pendingUrl = null;
+      // Bounded: some storage backends never report completion.
+      await Promise.race([
+        session.defaultSession.clearStorageData({
+          storages: ['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage'],
+        }),
+        new Promise((r) => setTimeout(r, 3000)),
+      ]).catch(() => {});
+      worker.loadURL(HOME);
+      break;
+    case 'exec': {
+      // Run a script in the page and return its (awaited) result.
+      try {
+        const out = await worker.webContents.executeJavaScript(String(cmd.js), true);
+        emit({ type: 'resp', id, status: 200, body: typeof out === 'string' ? out : JSON.stringify(out) });
+      } catch (e) {
+        emit({ type: 'resp', id, status: 0, error: String(e) });
+      }
+      break;
+    }
     case 'eval':
       if (typeof cmd.js === 'string') js(cmd.js);
       break;
@@ -141,8 +163,13 @@ app.whenReady().then(() => {
   createWorker();
   if (process.argv.includes('--show')) showWindow(HOME);
   const rl = readline.createInterface({ input: process.stdin });
+  // Commands run strictly in order (a reset must finish before the login
+  // window that follows it opens).
+  let queue = Promise.resolve();
   rl.on('line', (line) => {
-    try { handle(JSON.parse(line)); } catch (e) { process.stderr.write(`ttu-bridge: bad command: ${e}\n`); }
+    queue = queue
+      .then(() => handle(JSON.parse(line)))
+      .catch((e) => process.stderr.write(`ttu-bridge: bad command: ${e}\n`));
   });
   rl.on('close', () => app.quit());  // parent went away
 });

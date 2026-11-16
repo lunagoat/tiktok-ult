@@ -211,10 +211,11 @@ impl Bridge {
             }
             "page" => {
                 let finished = v.get("finished").and_then(Value::as_bool).unwrap_or(false);
+                // Login state is NOT taken from here: this only knows whether a
+                // session cookie exists, and a stale cookie is not a login. The
+                // page's own "ready" report (which carries the user) decides.
                 if !finished {
                     self.0.ready.set(false);
-                } else if let Some(l) = v.get("loggedIn").and_then(Value::as_bool) {
-                    self.set_login(l);
                 }
             }
             "window" => self.emit(Event::Window(v.get("visible").and_then(Value::as_bool).unwrap_or(false))),
@@ -314,9 +315,6 @@ impl Bridge {
         match self.request(json!({"cmd": "cookies"})).await {
             Ok((_, line)) => {
                 let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                if let Some(l) = v.get("loggedIn").and_then(Value::as_bool) {
-                    self.set_login(l);
-                }
                 MediaHeaders {
                     cookie: v.get("cookie").and_then(Value::as_str).unwrap_or("").into(),
                     user_agent: v.get("ua").and_then(Value::as_str).unwrap_or("").into(),
@@ -332,6 +330,13 @@ impl Bridge {
             self.send(json!({"cmd": "navigate", "url": u}));
         }
         self.send(json!({"cmd": "show"}));
+    }
+
+    /// Forget the whole web session (cookies and site data) and reload.
+    /// Used for logging out and before logging in from a logged-out state.
+    pub fn reset_session(&self) {
+        self.0.ready.set(false);
+        self.send(json!({"cmd": "reset"}));
     }
 
     pub fn hide(&self) {
