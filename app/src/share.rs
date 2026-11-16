@@ -106,6 +106,13 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     list.append(&copy);
     list.append(&dl);
     list.append(&web);
+    let tt = row("browser", "Open in TikTok web window", "TikTok's own page, signed in as you");
+    list.append(&tt);
+    let (c, d, it) = (ctx.clone(), dialog.clone(), item.clone());
+    tt.connect_activated(move |_| {
+        c.bridge.show(Some(&it.share_url()));
+        d.close();
+    });
 
     let (c, d, it) = (ctx.clone(), dialog.clone(), item.clone());
     copy.connect_activated(move |_| {

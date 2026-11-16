@@ -62,19 +62,51 @@ fn find_cover(v: &Value, depth: u32) -> Option<String> {
     }
 }
 
+/// The first user in a `from_user` / `from_users` value (object or array).
+fn first_user(v: Option<&Value>) -> Option<Author> {
+    match v? {
+        Value::Array(a) => a.first().filter(|u| u.is_object()).map(Author::from_json),
+        u @ Value::Object(_) => Some(Author::from_json(u)),
+        _ => None,
+    }
+}
+
 fn notice_from(v: &Value) -> Notice {
     // The payload lives under a key named after the kind of notice.
-    let (kind, body) = ["digg", "comment", "follow", "at", "announcement", "vote", "duet", "repost", "tcm_notice"]
+    let (kind, body) = ["digg", "comment", "follow", "at", "template_notice", "announcement", "vote", "duet", "repost"]
         .iter()
         .find_map(|k| v.get(*k).filter(|b| b.is_object()).map(|b| (*k, b)))
         .unwrap_or(("", v));
-    let comment_text = body
-        .get("comment")
-        .map(|c| s(c, "text"))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_default();
-    let text = match kind {
-        "digg" => "liked your video".to_string(),
+    let time = n(v, "create_time");
+
+    // System-rendered notices carry their own text, actor and image.
+    if kind == "template_notice" {
+        let null = Value::Null;
+        let nt = body.get("notice").unwrap_or(&null);
+        let title = nt.get("title").unwrap_or(&null);
+        let others = n(title, "merge_count") - 1;
+        let mut text = s(nt, "content");
+        if text.is_empty() {
+            text = "sent you a notification".into();
+        }
+        if others > 0 {
+            text = format!("and {others} other{} {text}", if others == 1 { "" } else { "s" });
+        }
+        let thumb = nt.get("image_url").and_then(|i| find_cover(&serde_json::json!({ "cover": i }), 0)).unwrap_or_default();
+        return Notice { user: first_user(title.get("from_users")), text, time, thumb };
+    }
+
+    let comment = body.get("comment");
+    let comment_text = comment.map(|c| s(c, "text")).filter(|t| !t.is_empty()).unwrap_or_default();
+    // Who did it: the explicit sender, else the comment's author. Never fall
+    // back to the post (its author is the account owner).
+    let user = first_user(body.get("from_user"))
+        .or_else(|| first_user(comment.and_then(|c| c.get("user"))))
+        .or_else(|| if body.get("aweme").is_none() { find_user(body, 0) } else { None });
+    let others = n(body, "merge_count") - 1;
+    let mut text = match kind {
+        "digg" if comment_text.is_empty() => "liked your video".to_string(),
+        "digg" => format!("liked your comment: {comment_text}"),
         "comment" if !comment_text.is_empty() => format!("commented: {comment_text}"),
         "comment" => "commented on your video".to_string(),
         "follow" => "started following you".to_string(),
@@ -92,7 +124,11 @@ fn notice_from(v: &Value) -> Notice {
             t.unwrap_or_else(|| "sent you a notification".into())
         }
     };
-    Notice { user: find_user(body, 0), text, time: n(v, "create_time"), thumb: find_cover(body, 0).unwrap_or_default() }
+    if others > 0 && user.is_some() {
+        text = format!("and {others} other{} {text}", if others == 1 { "" } else { "s" });
+    }
+    let thumb = body.get("aweme").and_then(|a| find_cover(a, 0)).unwrap_or_default();
+    Notice { user, text, time, thumb }
 }
 
 /// Fetch a page of notifications. Returns (notices, next max_time, has_more).

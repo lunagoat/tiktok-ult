@@ -47,7 +47,12 @@ fn main() -> glib::ExitCode {
     }
     detach_from_terminal();
     player::init();
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let mut flags = gtk::gio::ApplicationFlags::empty();
+    if std::env::var_os("TTU_TEST").is_some() {
+        // Test runs must not hand off to an already running instance.
+        flags |= gtk::gio::ApplicationFlags::NON_UNIQUE;
+    }
+    let app = adw::Application::builder().application_id(APP_ID).flags(flags).build();
     app.connect_activate(|app| {
         if let Some(w) = app.active_window() {
             w.present();
