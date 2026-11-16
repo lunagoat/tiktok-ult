@@ -1,0 +1,198 @@
+// Injected into tiktok.com at document-start by ttu-bridge.
+// - Captures the web app's own /api/ responses and forwards them to the host.
+// - Exposes __ttu.call() so the host can make API requests through the page's
+//   own (signing) fetch, with the session's cookies.
+(() => {
+  if (window.__ttu || window.top !== window) return;
+  if (!/(^|\.)tiktok\.com$/.test(location.hostname)) return;
+
+  const post = (o) => {
+    try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {}
+  };
+
+  const SIGN_PARAMS = ['X-Bogus', 'X-Gnarly', '_signature', 'msToken'];
+  // Parameters that belong to one endpoint, never to the shared template.
+  const COMMON_KEYS = [
+    'WebIdLastTime', 'aid', 'app_language', 'app_name', 'browser_language',
+    'browser_name', 'browser_online', 'browser_platform', 'browser_version',
+    'channel', 'cookie_enabled', 'data_collection_enabled', 'device_id',
+    'device_platform', 'focus_state', 'from_page', 'history_len',
+    'is_fullscreen', 'is_page_visible', 'language', 'odinId', 'os',
+    'priority_region', 'referer', 'region', 'screen_height', 'screen_width',
+    'tz_name', 'user_is_login', 'webcast_language',
+  ];
+
+  const state = { tmpl: null };
+
+  const isApi = (u) => {
+    try {
+      const url = new URL(u, location.href);
+      return /tiktok\.com$/.test(url.hostname) &&
+        (url.pathname.startsWith('/api/') || url.pathname.startsWith('/webcast/') ||
+         url.pathname.startsWith('/tiktok/'));
+    } catch (e) { return false; }
+  };
+
+  const learn = (u) => {
+    try {
+      const url = new URL(u, location.href);
+      if (!url.searchParams.get('aid') || !url.searchParams.get('device_id')) return;
+      const t = {};
+      for (const k of COMMON_KEYS) {
+        const v = url.searchParams.get(k);
+        if (v !== null) t[k] = v;
+      }
+      const first = !state.tmpl;
+      state.tmpl = Object.assign(state.tmpl || {}, t);
+      if (first) post({ type: 'template', keys: Object.keys(t).length });
+    } catch (e) {}
+  };
+
+  const fallbackTemplate = () => {
+    let ctx = {};
+    try {
+      const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+      ctx = JSON.parse(el.textContent).__DEFAULT_SCOPE__['webapp.app-context'] || {};
+    } catch (e) {}
+    const lang = ctx.language || navigator.language || 'en';
+    return {
+      WebIdLastTime: String(ctx.webIdCreatedTime || Math.floor(Date.now() / 1000)),
+      aid: '1988',
+      app_language: lang,
+      app_name: 'tiktok_web',
+      browser_language: navigator.language,
+      browser_name: 'Mozilla',
+      browser_online: 'true',
+      browser_platform: navigator.platform,
+      browser_version: navigator.userAgent.replace(/^Mozilla\//, ''),
+      channel: 'tiktok_web',
+      cookie_enabled: 'true',
+      data_collection_enabled: 'true',
+      device_id: String(ctx.wid || ''),
+      device_platform: 'web_pc',
+      focus_state: 'true',
+      from_page: 'fyp',
+      history_len: '3',
+      is_fullscreen: 'false',
+      is_page_visible: 'true',
+      language: lang,
+      odinId: String(ctx.odinId || ''),
+      os: 'linux',
+      priority_region: ctx.user ? (ctx.user.region || '') : '',
+      referer: '',
+      region: ctx.region || 'US',
+      screen_height: String(screen.height),
+      screen_width: String(screen.width),
+      tz_name: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      user_is_login: ctx.user ? 'true' : 'false',
+      webcast_language: lang,
+    };
+  };
+
+  const capture = (url, status, text, via) => {
+    learn(url);
+    try { (state.last = state.last || {})[new URL(url, location.href).pathname] = { url: String(url), via }; } catch (e) {}
+    let path = '';
+    try { path = new URL(url, location.href).pathname; } catch (e) {}
+    post({ type: 'captured', path, url: String(url), status, body: text });
+  };
+
+  // ---- fetch hook (installed before TikTok's SDK wraps fetch, so we sit
+  // innermost and see final, signed URLs) ----
+  const nativeFetch = window.fetch;
+  const hookedFetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    const own = init && init.__ttu;
+    const p = nativeFetch.apply(this, arguments);
+    if (!own && isApi(url)) {
+      p.then((r) => {
+        r.clone().text().then((t) => capture(url, r.status, t, 'fetch')).catch(() => {});
+      }).catch(() => {});
+    } else if (own) {
+      learn(url);
+    }
+    return p;
+  };
+  window.fetch = hookedFetch;
+
+  // ---- XHR hook ----
+  const xo = XMLHttpRequest.prototype.open;
+  const xs = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__ttuUrl = url;
+    return xo.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    const url = this.__ttuUrl;
+    if (url && isApi(url)) {
+      this.addEventListener('load', () => {
+        try {
+          const rt = this.responseType;
+          if (rt === '' || rt === 'text') capture(this.responseURL || url, this.status, this.responseText, 'xhr');
+          else if (rt === 'json') capture(this.responseURL || url, this.status, JSON.stringify(this.response), 'xhr');
+        } catch (e) {}
+      });
+    }
+    return xs.apply(this, arguments);
+  };
+
+  const call = async (id, req) => {
+    try {
+      const common = req.raw ? {} : Object.assign({}, state.tmpl || fallbackTemplate());
+      const qs = new URLSearchParams(common);
+      for (const [k, v] of Object.entries(req.params || {})) qs.set(k, String(v));
+      for (const k of SIGN_PARAMS) qs.delete(k);
+      const q = qs.toString();
+      const url = (req.base || 'https://www.tiktok.com') + req.path + (q ? '?' + q : '');
+      const init = {
+        method: req.method || 'GET',
+        credentials: 'include',
+        headers: Object.assign({}, req.headers || {}),
+        __ttu: true,
+      };
+      if (req.body != null) {
+        if (typeof req.body === 'string') {
+          init.body = req.body;
+        } else {
+          init.body = new URLSearchParams(req.body).toString();
+          if (!init.headers['content-type']) init.headers['content-type'] = 'application/x-www-form-urlencoded';
+        }
+      }
+      // window.fetch here is whatever the page installed on top of ours,
+      // i.e. the signing wrapper.
+      const r = await window.fetch(url, init);
+      const text = await r.text();
+      post({ type: 'resp', id, status: r.status, body: text });
+    } catch (e) {
+      post({ type: 'resp', id, status: 0, error: String(e) });
+    }
+  };
+
+  const universal = (id) => {
+    try {
+      const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+      post({ type: 'resp', id, status: 200, body: el ? el.textContent : '{}' });
+    } catch (e) {
+      post({ type: 'resp', id, status: 0, error: String(e) });
+    }
+  };
+
+  window.__ttu = { call, universal, state, fallbackTemplate };
+
+  const ready = () => {
+    let ctx = {};
+    try {
+      const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+      ctx = JSON.parse(el.textContent).__DEFAULT_SCOPE__['webapp.app-context'] || {};
+    } catch (e) {}
+    post({
+      type: 'ready',
+      url: location.href,
+      user: ctx.user || null,
+      region: ctx.region || null,
+      signer: window.fetch !== hookedFetch,
+    });
+  };
+  if (document.readyState === 'complete') setTimeout(ready, 0);
+  else window.addEventListener('load', () => setTimeout(ready, 300));
+})();
