@@ -329,6 +329,13 @@ impl Bridge {
         serde_json::from_str(&body).map_err(|e| format!("{path}: bad JSON ({e})"))
     }
 
+    /// Debug aid: evaluate a script in the hidden page and return its value
+    /// as text (supported by the browser and Electron bridges).
+    pub async fn exec(&self, js: &str) -> Result<String, String> {
+        let (_, body) = self.request(json!({"cmd": "exec", "js": js})).await?;
+        Ok(body)
+    }
+
     pub async fn media_headers(&self) -> MediaHeaders {
         match self.request(json!({"cmd": "cookies"})).await {
             Ok((_, line)) => {

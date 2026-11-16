@@ -13,6 +13,7 @@ mod api_profile;
 mod api_search;
 mod bridge;
 mod comments;
+mod control;
 mod ctx;
 mod feed;
 mod grid;
@@ -42,7 +43,7 @@ const APP_ID: &str = "io.github.tiktok_ult";
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 3 && ["--api", "--post", "--page"].contains(&args[1].as_str()) {
+    if args.len() >= 3 && ["--api", "--post", "--page", "--exec"].contains(&args[1].as_str()) {
         return debug_call(&args);
     }
     detach_from_terminal();
@@ -96,6 +97,36 @@ fn detach_from_terminal() {
 }
 
 fn debug_call(args: &[String]) -> glib::ExitCode {
+    // If the app is already running, go through it (a second bridge on the
+    // same browser profile would clash with it).
+    {
+        let params: serde_json::Value = args
+            .get(3)
+            .map(|s| serde_json::from_str(s).expect("params must be JSON"))
+            .unwrap_or_else(|| serde_json::json!({}));
+        let req = match args[1].as_str() {
+            "--page" => serde_json::json!({"kind": "page", "path": args[2]}),
+            "--exec" => serde_json::json!({"kind": "exec", "js": args[2]}),
+            "--post" => serde_json::json!({"kind": "post", "path": args[2], "params": params}),
+            _ => serde_json::json!({"kind": "get", "path": args[2], "params": params}),
+        };
+        if let Some(result) = control::request(&req) {
+            return match result {
+                Ok(serde_json::Value::String(s)) => {
+                    println!("{s}");
+                    glib::ExitCode::SUCCESS
+                }
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    glib::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    glib::ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let main_loop = glib::MainLoop::new(None, false);
     let bridge = match Bridge::spawn() {
         Ok(b) => b,
@@ -114,6 +145,7 @@ fn debug_call(args: &[String]) -> glib::ExitCode {
     glib::spawn_future_local(async move {
         let r = match mode.as_str() {
             "--page" => b.page_data(&path).await,
+            "--exec" => b.exec(&path).await.map(serde_json::Value::String),
             "--post" => b.post(&path, params, serde_json::Value::Null).await,
             _ => b.get(&path, params).await,
         };
@@ -517,6 +549,8 @@ fn build_ui(app: &adw::Application) {
             }
         });
     }
+
+    control::serve(&bridge);
 
     let b = bridge.clone();
     window.connect_close_request(move |_| {
