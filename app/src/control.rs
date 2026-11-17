@@ -42,6 +42,19 @@ async fn handle(bridge: &Bridge, line: &str) -> Value {
         "exec" => bridge.exec(&text("js")).await.map(Value::String),
         "netlog" => bridge.netlog(&text("match")).await.map(Value::String),
         "aux" => bridge.aux(req.get("op").cloned().unwrap_or_else(|| json!({}))).await.map(Value::String),
+        // Actions exactly as the UI performs them (for end-to-end tests).
+        "follow" | "like" | "save" => {
+            let on = req.get("on").and_then(Value::as_bool).unwrap_or(true);
+            let r = match text("kind").as_str() {
+                "follow" => {
+                    let user = crate::model::Author { unique_id: text("unique_id"), id: text("id"), sec_uid: text("sec_uid"), ..Default::default() };
+                    crate::api::follow(bridge, &user, on).await
+                }
+                "like" => crate::api::like(bridge, &text("id"), on).await,
+                _ => crate::api::save(bridge, &text("id"), &text("sec_uid"), on).await,
+            };
+            r.map(|()| json!("done"))
+        }
         "status" => Ok(json!({"loggedIn": bridge.logged_in()})),
         other => Err(format!("unknown kind {other:?}")),
     };

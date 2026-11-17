@@ -90,7 +90,81 @@ pub async fn save(b: &Bridge, item_id: &str, author_sec_uid: &str, on: bool) -> 
     check(&v)
 }
 
+thread_local! {
+    /// The hidden "follow" tab handles one action at a time.
+    static UI_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Locates TikTok's own follow button on a profile page.
+const FOLLOW_BUTTON: &str = r#"(() => {
+  const b = [...document.querySelectorAll('[data-e2e="follow-button"]')].find((e) => e.getBoundingClientRect().width > 30);
+  if (!b) return JSON.stringify({ path: location.pathname });
+  const r = b.getBoundingClientRect();
+  return JSON.stringify({ path: location.pathname, text: (b.innerText || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 });
+})()"#;
+
+async fn pause(ms: u64) {
+    gtk::glib::timeout_future(std::time::Duration::from_millis(ms)).await;
+}
+
+/// Follow/unfollow by pressing TikTok's own button on the profile page in a
+/// hidden tab, with real input. TikTok answers "success" to a follow sent as
+/// a bare API request but does not apply it; its own button is honoured.
+async fn follow_on_page(b: &Bridge, unique_id: &str, on: bool) -> Result<(), String> {
+    let tab = "follow";
+    b.aux(json!({"op": "open", "tab": tab, "url": format!("https://www.tiktok.com/@{unique_id}")})).await?;
+    let want_path = format!("/@{}", unique_id.to_lowercase());
+    let mut clicks = 0;
+    let mut since_click = 0u32;
+    for _ in 0..50 {
+        pause(300).await;
+        let out = b.aux(json!({"op": "exec", "tab": tab, "js": FOLLOW_BUTTON})).await?;
+        let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+        // Only ever act on the profile we asked for.
+        if !crate::model::s(&v, "path").to_lowercase().starts_with(&want_path) {
+            continue;
+        }
+        let text = crate::model::s(&v, "text").to_lowercase();
+        if text.is_empty() {
+            continue;
+        }
+        let followed = matches!(text.as_str(), "following" | "friends" | "requested");
+        if followed == on {
+            return Ok(());
+        }
+        since_click += 1;
+        if clicks == 0 || (clicks == 1 && since_click > 16) {
+            let (x, y) = (v.get("x").and_then(Value::as_f64), v.get("y").and_then(Value::as_f64));
+            if let (Some(x), Some(y)) = (x, y) {
+                b.aux(json!({"op": "click", "tab": tab, "x": x, "y": y})).await?;
+                clicks += 1;
+                since_click = 0;
+            }
+        }
+    }
+    Err("TikTok's follow button did not respond".into())
+}
+
 pub async fn follow(b: &Bridge, user: &Author, on: bool) -> Result<(), String> {
+    if !user.unique_id.is_empty() {
+        while UI_BUSY.with(|x| x.get()) {
+            pause(150).await;
+        }
+        UI_BUSY.with(|x| x.set(true));
+        let r = follow_on_page(b, &user.unique_id, on).await;
+        // Park the tab so the profile page does not keep running.
+        let _ = b.aux(json!({"op": "open", "tab": "follow", "url": "about:blank"})).await;
+        UI_BUSY.with(|x| x.set(false));
+        match r {
+            // Bridges without a second tab fall back to the plain request.
+            Err(e) if e == "unsupported" => {}
+            other => return other,
+        }
+    }
+    follow_request(b, user, on).await
+}
+
+async fn follow_request(b: &Bridge, user: &Author, on: bool) -> Result<(), String> {
     let v = b
         .post(
             "/api/commit/follow/user/",

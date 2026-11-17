@@ -161,6 +161,7 @@ async function handle(cmd) {
       app.quit();
       break;
     default:
+      if (id !== null) emit({ type: 'resp', id, status: 0, error: 'unsupported' });
       process.stderr.write(`ttu-bridge: unknown cmd ${cmd.cmd}\n`);
   }
 }

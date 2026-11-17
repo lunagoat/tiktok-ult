@@ -264,3 +264,13 @@ button.ttu-s-user:hover { background-color: rgba(255, 255, 255, 0.06); }
 .ttu-s-user-sub { font-size: 13px; color: rgba(255, 255, 255, 0.55); }
 
 .ttu-live-chat-line { background: rgba(0,0,0,0.34); color: #fff; font-size: 13.5px; padding: 4px 9px; border-radius: 12px; text-shadow: 0 1px 2px rgba(0,0,0,0.5); }
+
+.ttu-dm-bar { padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.ttu-dm-name { font-weight: 700; font-size: 15px; }
+.ttu-dm-time { font-size: 12px; color: rgba(255,255,255,0.5); }
+.ttu-dm-bubble { padding: 8px 12px; border-radius: 16px; font-size: 14.5px; }
+.ttu-dm-bubble.theirs { background: rgba(255,255,255,0.12); color: #fff; }
+.ttu-dm-bubble.mine { background: #2f7de1; color: #fff; }
+button.ttu-dm-card { padding: 0; border-radius: 12px; background: #161616; box-shadow: none; }
+button.ttu-dm-card picture { border-radius: 12px; }
+.ttu-dm-input { padding: 8px 10px; border-top: 1px solid rgba(255,255,255,0.08); }

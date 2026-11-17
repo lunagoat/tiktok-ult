@@ -312,7 +312,7 @@ async function startBrowser(show, url) {
   ws.onclose = () => { for (const p of pending.values()) p.reject(new Error('closed')); pending.clear(); };
 
   session = null;
-  aux = null;
+  tabs.clear();
   let target = null;
   for (let i = 0; i < 50 && !target; i++) {
     const { targetInfos } = await cdp('Target.getTargets', {}, null);
@@ -355,13 +355,16 @@ async function restart(show, url) {
 
 // A second hidden tab (direct messages). It is driven only through what a
 // user could do: reading the rendered page and real keyboard/mouse input.
-let aux = null;  // { targetId, session }
+// Several named tabs can exist (cmd.tab, default "aux").
+const tabs = new Map();  // name -> { targetId, session }
 
 async function auxCommand(id, cmd) {
   const ok = (body) => emit({ type: 'resp', id, status: 200, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  const tabName = cmd.tab || 'aux';
+  let aux = tabs.get(tabName) || null;
   try {
     if (cmd.op === 'close') {
-      if (aux) { await cdp('Target.closeTarget', { targetId: aux.targetId }, null).catch(() => {}); aux = null; }
+      if (aux) { await cdp('Target.closeTarget', { targetId: aux.targetId }, null).catch(() => {}); tabs.delete(tabName); }
       return ok('closed');
     }
     if (cmd.op === 'open') {
@@ -369,6 +372,7 @@ async function auxCommand(id, cmd) {
         const { targetId } = await cdp('Target.createTarget', { url: cmd.url || 'about:blank' }, null);
         const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true }, null);
         aux = { targetId, session: sessionId };
+        tabs.set(tabName, aux);
         await cdp('Page.enable', {}, sessionId);
         await cdp('Network.enable', {}, sessionId);
       } else if (cmd.url) {

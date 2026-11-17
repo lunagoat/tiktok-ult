@@ -15,6 +15,7 @@ mod bridge;
 mod comments;
 mod control;
 mod ctx;
+mod dm;
 mod feed;
 mod grid;
 mod icons;

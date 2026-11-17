@@ -233,7 +233,12 @@ fn main() {
                         let _ = webview.load_url(HOME);
                     }
                     "quit" => *control_flow = ControlFlow::Exit,
-                    other => eprintln!("ttu-bridge: unknown cmd {other:?}"),
+                    other => {
+                        if !id.is_null() {
+                            emit(&json!({"type": "resp", "id": id, "status": 0, "error": "unsupported"}));
+                        }
+                        eprintln!("ttu-bridge: unknown cmd {other:?}");
+                    }
                 }
             }
             _ => {}

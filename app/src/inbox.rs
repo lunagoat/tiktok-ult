@@ -233,7 +233,7 @@ fn logged_in(ctx: &Rc<Ctx>) -> gtk::Widget {
     ml.set_hexpand(true);
     ml.set_xalign(0.0);
     mb.append(&ml);
-    let hint = gtk::Label::new(Some("opens TikTok's web chat"));
+    let hint = gtk::Label::new(Some("Direct messages"));
     hint.add_css_class("dim-label");
     mb.append(&hint);
     messages.set_child(Some(&mb));
@@ -242,7 +242,7 @@ fn logged_in(ctx: &Rc<Ctx>) -> gtk::Widget {
     messages.set_margin_end(12);
     messages.set_margin_bottom(8);
     let c = ctx.clone();
-    messages.connect_clicked(move |_| c.bridge.show(Some("https://www.tiktok.com/messages")));
+    messages.connect_clicked(move |_| crate::dm::open(&c));
     root.append(&messages);
 
     let list = gtk::ListBox::new();
