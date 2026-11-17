@@ -148,3 +148,52 @@ pub async fn user_favourites(
     let has_more = crate::model::b(&v, "hasMore");
     Ok((items, next, has_more))
 }
+
+/// The site's own collection list uses publicOnly=false for the signed-in user.
+pub async fn collections(bridge: &Bridge) -> Result<Vec<crate::model::Collection>, String> {
+    let user = own_user(bridge).await?;
+    if user.sec_uid.is_empty() { return Err("Missing signed-in user ID".into()); }
+    let mut cursor = String::from("0");
+    let mut result: Vec<crate::model::Collection> = Vec::new();
+    loop {
+        let v = bridge.get("/api/user/collection_list/", json!({
+            "secUid": user.sec_uid, "count": 30, "cursor": cursor,
+            "publicOnly": false, "appId": 1988,
+        })).await?;
+        crate::api::check(&v)?;
+        let list = v.get("collectionList").and_then(Value::as_array)
+            .ok_or_else(|| "TikTok returned no collection list".to_string())?;
+        for value in list {
+            let collection = crate::model::Collection::from_json(value);
+            if !collection.id.is_empty() && !result.iter().any(|c| c.id == collection.id) {
+                result.push(collection);
+            }
+        }
+        let next = crate::model::s(&v, "cursor");
+        if !crate::model::b(&v, "hasMore") { break; }
+        if next.is_empty() || next == cursor || list.is_empty() {
+            return Err("TikTok returned an incomplete collection list; try again".into());
+        }
+        cursor = next;
+    }
+    Ok(result)
+}
+
+pub async fn collection_items(
+    bridge: &Bridge, id: &str, cursor: &str,
+) -> Result<(Vec<Item>, String, bool), String> {
+    if id.is_empty() { return Err("Missing collection ID".into()); }
+    let v = bridge.get("/api/collection/item_list/", json!({
+        "collectionId": id, "count": 30, "cursor": cursor, "coverFormat": 2, "sourceType": 113,
+    })).await?;
+    crate::api::check(&v)?;
+    if !v.get("itemList").is_some_and(Value::is_array) {
+        return Err("TikTok returned no collection videos".into());
+    }
+    let mut items = Item::list_from(&v, "itemList");
+    for item in &mut items {
+        item.collection_id = id.to_string();
+        item.saved = true;
+    }
+    Ok((items, crate::model::s(&v, "cursor"), crate::model::b(&v, "hasMore")))
+}

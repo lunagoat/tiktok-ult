@@ -7,12 +7,15 @@
 
 #![allow(dead_code)]
 
+#[macro_use]
+mod log;
 mod api;
 mod api_comments;
 mod api_profile;
 mod api_search;
 mod bridge;
 mod comments;
+mod collections;
 mod control;
 mod ctx;
 mod dm;
@@ -30,6 +33,7 @@ mod player;
 mod profile;
 mod search;
 mod share;
+mod share_card;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -49,7 +53,7 @@ fn main() -> glib::ExitCode {
         return debug_call(&args);
     }
     detach_from_terminal();
-    install_crash_log();
+    log::init();
     player::init();
     let mut flags = gtk::gio::ApplicationFlags::empty();
     if std::env::var_os("TTU_TEST").is_some() {
@@ -65,38 +69,6 @@ fn main() -> glib::ExitCode {
         build_ui(app);
     });
     app.run_with_args::<&str>(&[])
-}
-
-fn data_dir() -> std::path::PathBuf {
-    dirs::data_dir().unwrap_or_else(|| ".".into()).join("tiktok-ult")
-}
-
-/// stderr of the detached process: ~/.local/share/tiktok-ult/tiktok-ult.log
-/// (truncated each launch).
-fn log_file() -> Option<std::fs::File> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::File::create(dir.join("tiktok-ult.log")).ok()
-}
-
-/// Append panics (with a backtrace) to ~/.local/share/tiktok-ult/crash.log,
-/// since a detached instance has no terminal to print them to.
-fn install_crash_log() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        use std::io::Write;
-        let dir = data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let bt = std::backtrace::Backtrace::force_capture();
-            let _ = writeln!(f, "--- panic at unix {now}: {info}\n{bt}\n");
-        }
-        default(info);
-    }));
 }
 
 /// When started from a terminal, relaunch in a new session with no ties to
@@ -118,7 +90,7 @@ fn detach_from_terminal() {
         .env("TTU_FOREGROUND", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log_file().map(Stdio::from).unwrap_or_else(Stdio::null));
+        .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe and touches no shared state.
     unsafe {
         cmd.pre_exec(|| {

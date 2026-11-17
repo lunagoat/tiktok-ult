@@ -201,6 +201,8 @@ pub struct Item {
     pub photos: Vec<Photo>,
     pub liked: bool,
     pub saved: bool,
+    /// Collection this video was opened from; used when moving it.
+    pub collection_id: String,
     pub is_ad: bool,
     /// Set for LIVE entries surfaced in feeds.
     pub live_room_id: String,
@@ -297,6 +299,7 @@ impl Item {
             photos,
             liked: b(v, "digged"),
             saved: b(v, "collected"),
+            collection_id: s(v, "collectionId"),
             is_ad: b(v, "isAd"),
             live_room_id,
         })
@@ -389,4 +392,24 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// A saved-video collection (IDs remain strings to preserve 64-bit precision).
+#[derive(Clone, Debug, Default)]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub cover: String,
+    pub count: i64,
+}
+
+impl Collection {
+    pub fn from_json(v: &Value) -> Self {
+        Self {
+            id: s(v, "collectionId"),
+            name: s(v, "name"),
+            cover: v.get("cover").map(first_url).unwrap_or_default(),
+            count: n(v, "total"),
+        }
+    }
 }

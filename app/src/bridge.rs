@@ -195,6 +195,7 @@ impl Bridge {
     fn set_login(&self, v: bool) {
         if self.0.logged_in.get() != Some(v) {
             self.0.logged_in.set(Some(v));
+            tlog!("bridge: logged_in = {v}");
             self.emit(Event::Login(v));
         }
     }

@@ -212,6 +212,7 @@ impl Player {
                     i.playbin.set_property("uri", &url);
                     self.apply_state();
                 } else if let Some(cb) = i.on_error.borrow().as_ref() {
+                    tlog!("player: error, no more URLs: {text}");
                     cb(&text);
                 }
             }

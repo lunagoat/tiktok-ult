@@ -428,6 +428,7 @@ pub struct VideoPage {
     like_count: gtk::Label,
     save_icon: gtk::Image,
     save_count: gtk::Label,
+    save_busy: Cell<bool>,
     comment_count: gtk::Label,
     follow_badge: gtk::Button,
     active: Cell<bool>,
@@ -674,7 +675,7 @@ impl VideoPage {
 
         let save_icon = icons::image("bookmark", if item.saved { YELLOW } else { WHITE }, 32);
         let save_count = gtk::Label::new(Some(&compact(item.stats.saves)));
-        let save_btn = rail_button(&save_icon, &save_count, "Favourite (F)");
+        let save_btn = rail_button(&save_icon, &save_count, "Favourite (F) · Right-click to manage collections");
         rail.append(&save_btn);
 
         let share_icon = icons::image("share", WHITE, 32);
@@ -718,6 +719,7 @@ impl VideoPage {
             like_count,
             save_icon,
             save_count,
+            save_busy: Cell::new(false),
             comment_count,
             follow_badge,
             active: Cell::new(false),
@@ -767,6 +769,13 @@ impl VideoPage {
                 p.toggle_save();
             }
         });
+        let manage = gtk::GestureClick::new();
+        manage.set_button(3);
+        let w = Rc::downgrade(&page);
+        manage.connect_released(move |_, _, _, _| {
+            if let Some(p) = w.upgrade() { p.manage_collections(); }
+        });
+        save_btn.add_controller(manage);
         let w = Rc::downgrade(&page);
         comment_btn.connect_clicked(move |_| {
             if let Some(p) = w.upgrade() {
@@ -1089,10 +1098,26 @@ impl VideoPage {
         });
     }
 
-    pub fn toggle_save(self: &Rc<Self>) {
-        if !self.ctx.require_login() {
+    fn manage_collections(self: &Rc<Self>) {
+        if !self.ctx.require_login() { return; }
+        if !self.item.borrow().saved || self.save_busy.get() {
+            self.ctx.toast("Favourite this video first");
             return;
         }
+        let weak = Rc::downgrade(self);
+        crate::collections::open_picker(&self.ctx, &self.item.borrow(), Rc::new(move |id| {
+            if let Some(p) = weak.upgrade() {
+                p.item.borrow_mut().collection_id = id.to_string();
+                p.store();
+            }
+        }));
+    }
+
+    pub fn toggle_save(self: &Rc<Self>) {
+        if self.save_busy.get() || !self.ctx.require_login() {
+            return;
+        }
+        self.save_busy.set(true);
         let (id, on) = {
             let mut it = self.item.borrow_mut();
             it.saved = !it.saved;
@@ -1107,8 +1132,26 @@ impl VideoPage {
         glib::spawn_future_local(async move {
             let r = crate::api::save(&bridge, &id, &sec, on).await;
             let Some(p) = w.upgrade() else { return };
+            p.save_busy.set(false);
             match r {
-                Ok(()) => p.ctx.toast(if on { "Added to Favourites" } else { "Removed from Favourites" }),
+                Ok(()) => {
+                    if on {
+                        let weak = Rc::downgrade(&p);
+                        let item = p.item.borrow().clone();
+                        let ctx = p.ctx.clone();
+                        crate::collections::saved_toast(&p.ctx, move || {
+                            if let Some(p) = weak.upgrade() {
+                                p.manage_collections();
+                            } else {
+                                crate::collections::open_picker(&ctx, &item, Rc::new(|_| {}));
+                            }
+                        });
+                    } else {
+                        p.item.borrow_mut().collection_id.clear();
+                        p.store();
+                        p.ctx.toast("Removed from Favourites");
+                    }
+                },
                 Err(e) => {
                     {
                         let mut it = p.item.borrow_mut();

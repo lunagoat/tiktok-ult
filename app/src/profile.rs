@@ -73,6 +73,7 @@ fn login_prompt(ctx: &Rc<Ctx>) -> gtk::Widget {
 
 fn refresh_me_tab(ctx: &Rc<Ctx>, bin: &adw::Bin, generation: &Rc<Cell<u64>>) {
     let request_generation = generation.get().wrapping_add(1);
+    tlog!("profile: refresh own profile (#{request_generation})");
     generation.set(request_generation);
 
     if !ctx.logged_in() {
@@ -306,7 +307,10 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
     let grid_fav = if is_me {
         let g = crate::grid::VideoGrid::new(ctx, "Favourites");
         g.attach_scroll(&sw);
-        tab_stack.add_named(g.widget(), Some("favourites"));
+        let favourites = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        favourites.append(&crate::collections::profile_section(ctx));
+        favourites.append(g.widget());
+        tab_stack.add_named(&favourites, Some("favourites"));
         Some(g)
     } else {
         None

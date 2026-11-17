@@ -179,3 +179,48 @@ async fn follow_request(b: &Bridge, user: &Author, on: bool) -> Result<(), Strin
         .await?;
     check(&v)
 }
+
+// Confirmed in TikTok's 2135 / 7280 web chunks: mutation helper 908353
+// sends these parameters in the POST query (not a JSON body).
+pub async fn add_to_collection(b: &Bridge, collection_id: &str, item_id: &str) -> Result<(), String> {
+    if collection_id.is_empty() || item_id.is_empty() { return Err("Missing collection or video ID".into()); }
+    let v = b.post("/api/collection/modify_items/", json!({
+        "collectionId": collection_id, "commitIds": item_id,
+    }), Value::Null).await?;
+    check_collection_write(&v)
+}
+
+pub async fn create_collection(b: &Bridge, name: &str, private: bool) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 30 {
+        return Err("Use a collection name of 1–30 characters".into());
+    }
+    let v = b.post("/api/collection/create/", json!({
+        "collectionName": name, "collectionStatus": if private { 1 } else { 3 },
+    }), Value::Null).await?;
+    check_collection_write(&v)?;
+    let id = crate::model::s(&v, "collectionIdString");
+    if id.is_empty() {
+        return Err("TikTok did not return the created collection ID. Refresh collections before retrying.".into());
+    }
+    Ok(id)
+}
+
+fn check_collection_write(v: &Value) -> Result<(), String> {
+    let status = v.get("statusCode").or_else(|| v.get("status_code"));
+    if status.and_then(|s| s.as_i64().or_else(|| s.as_str().and_then(|s| s.parse().ok()))).is_none() {
+        return Err("TikTok did not confirm the collection change".into());
+    }
+    check(v)
+}
+
+/// Move a video opened from an existing collection using the site's exact casing.
+pub async fn move_to_collection(b: &Bridge, from: &str, target: &str, item_id: &str) -> Result<(), String> {
+    if from.is_empty() { return add_to_collection(b, target, item_id).await; }
+    if target.is_empty() || item_id.is_empty() { return Err("Missing collection or video ID".into()); }
+    if from == target { return Ok(()); }
+    let v = b.post("/api/collection/move_items/", json!({
+        "itemIDs": item_id, "fromCollectionID": from, "targetCollectionID": target,
+    }), Value::Null).await?;
+    check_collection_write(&v)
+}

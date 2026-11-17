@@ -235,6 +235,7 @@ fn more_chip(on_click: impl Fn() + 'static) -> gtk::Button {
 }
 
 pub fn open(ctx: &Rc<Ctx>, item: &Item) {
+    tlog!("share: open sheet for item {}", item.id);
     install_css();
 
     let dialog = adw::Dialog::new();
@@ -445,16 +446,20 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                     let slot2 = slot.clone();
 
                     let chip = recipient_chip(r, is_sel, move || {
-                        let mut ids = selected_ids2.borrow_mut();
-                        let mut sels = selected_recipients2.borrow_mut();
-                        if ids.contains(&r_clone.id) {
-                            ids.remove(&r_clone.id);
-                            sels.retain(|x| x.id != r_clone.id);
-                        } else {
-                            ids.insert(r_clone.id.clone());
-                            sels.push(r_clone.clone());
-                        }
-                        let count = sels.len();
+                        // Borrows end before the strip is rebuilt below
+                        // (the rebuild reads both sets).
+                        let count = {
+                            let mut ids = selected_ids2.borrow_mut();
+                            let mut sels = selected_recipients2.borrow_mut();
+                            if ids.contains(&r_clone.id) {
+                                ids.remove(&r_clone.id);
+                                sels.retain(|x| x.id != r_clone.id);
+                            } else {
+                                ids.insert(r_clone.id.clone());
+                                sels.push(r_clone.clone());
+                            }
+                            sels.len()
+                        };
                         action_box2.set_visible(count > 0);
                         send_btn2.set_sensitive(count > 0);
                         let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
@@ -477,6 +482,39 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     *refresh_slot.borrow_mut() = Some(refresh_strip.clone());
 
     refresh_strip();
+
+    // TikTok's own "Share to" friends first: these are the people a video
+    // card can be sent to.
+    if ctx.logged_in() {
+        let (c, known, refresh, url) = (ctx.clone(), known_recipients.clone(), refresh_strip.clone(), item.share_url());
+        glib::spawn_future_local(async move {
+            match crate::share_card::friends(&c, &url).await {
+                Ok(friends) if !friends.is_empty() => {
+                    {
+                        let mut list = known.borrow_mut();
+                        let fresh: Vec<Recipient> = friends
+                            .into_iter()
+                            .map(|f| Recipient {
+                                id: format!("user:{}", f.unique_id),
+                                name: if f.name.is_empty() { f.unique_id.clone() } else { f.name },
+                                username: Some(f.unique_id),
+                                avatar: f.avatar,
+                                conversation_index: None,
+                            })
+                            .collect();
+                        // Drop entries the share list now covers by name.
+                        list.retain(|r| !fresh.iter().any(|f| f.id == r.id || f.name == r.name));
+                        let rest = std::mem::take(&mut *list);
+                        *list = fresh;
+                        list.extend(rest);
+                    }
+                    refresh();
+                }
+                Ok(_) => {}
+                Err(e) => tlog!("share: TikTok friend list unavailable: {e}"),
+            }
+        });
+    }
 
     // Background fetch if recent list is empty and user is logged in
     if ctx.logged_in() {
@@ -583,22 +621,25 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
 
             let click = gtk::GestureClick::new();
             click.connect_released(move |_, _, _, _| {
-                let mut ids = s_ids.borrow_mut();
-                let mut sels = s_recips.borrow_mut();
-                if ids.contains(&r_clone.id) {
-                    ids.remove(&r_clone.id);
-                    sels.retain(|x| x.id != r_clone.id);
-                    check.set_visible(false);
-                } else {
-                    ids.insert(r_clone.id.clone());
-                    sels.push(r_clone.clone());
-                    check.set_visible(true);
-                    let mut known = k_recips.borrow_mut();
-                    if !known.iter().any(|x| x.id == r_clone.id) {
-                        known.push(r_clone.clone());
+                // Borrows end before ref_strip(), which reads these sets.
+                let count = {
+                    let mut ids = s_ids.borrow_mut();
+                    let mut sels = s_recips.borrow_mut();
+                    if ids.contains(&r_clone.id) {
+                        ids.remove(&r_clone.id);
+                        sels.retain(|x| x.id != r_clone.id);
+                        check.set_visible(false);
+                    } else {
+                        ids.insert(r_clone.id.clone());
+                        sels.push(r_clone.clone());
+                        check.set_visible(true);
+                        let mut known = k_recips.borrow_mut();
+                        if !known.iter().any(|x| x.id == r_clone.id) {
+                            known.push(r_clone.clone());
+                        }
                     }
-                }
-                let count = sels.len();
+                    sels.len()
+                };
                 a_box.set_visible(count > 0);
                 s_btn.set_sensitive(count > 0);
                 let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
@@ -711,7 +752,28 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                 let mut sent_count = 0;
                 let share_url = it.share_url();
 
-                for r in &targets {
+                // Native video card through TikTok's own Share dialog.
+                let card_targets: Vec<(String, String)> = targets
+                    .iter()
+                    .map(|r| (r.username.clone().unwrap_or_default(), r.name.clone()))
+                    .collect();
+                let fallback = match crate::share_card::send(&c, &share_url, &card_targets, note_opt.as_deref()).await {
+                    Ok(()) => {
+                        sent_count = targets.len();
+                        false
+                    }
+                    // Send may have been pressed: never send a second copy.
+                    Err(e) if e.sent_maybe => {
+                        errors.push(e.msg);
+                        false
+                    }
+                    Err(e) => {
+                        tlog!("share: video card unavailable ({}), sending link instead", e.msg);
+                        true
+                    }
+                };
+
+                for r in targets.iter().filter(|_| fallback) {
                     match crate::dm::send_video_message(
                         &c,
                         r.conversation_index,
@@ -722,9 +784,11 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                     .await
                     {
                         Ok(()) => {
+                            tlog!("share: sent {} to {}", it.id, r.name);
                             sent_count += 1;
                         }
                         Err(e) => {
+                            tlog!("share: send {} to {} failed: {e}", it.id, r.name);
                             errors.push(format!("{}: {e}", r.name));
                         }
                     }
@@ -761,6 +825,10 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     // Layout in dialog
     let sw = gtk::ScrolledWindow::new();
     sw.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    // Without this the bottom sheet sizes to the scroller's minimum and
+    // shows only a sliver of the content.
+    sw.set_propagate_natural_height(true);
+    sw.set_max_content_height(640);
     sw.set_child(Some(&main_box));
 
     let tv = adw::ToolbarView::new();
