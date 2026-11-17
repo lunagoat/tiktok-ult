@@ -28,6 +28,10 @@ pub fn init() {
 
 struct Inner {
     playbin: gst::Element,
+    audio_sink: gst::Element,
+    audio_enabled: Cell<bool>,
+    has_video: bool,
+    on_audio_changed: RefCell<Option<Box<dyn Fn(f64, bool)>>>,
     paintable: Option<gdk::Paintable>,
     urls: RefCell<Vec<String>>,
     url_idx: Cell<usize>,
@@ -53,6 +57,28 @@ impl Player {
             .build()
             .or_else(|_| gst::ElementFactory::make("playbin").build())
             .expect("playbin");
+
+        let audio_sink = gst::ElementFactory::make("pulsesink")
+            .property("client-name", "TikTok Ult")
+            .property("stream-properties", gst::Structure::builder("props")
+                .field("application.name", "TikTok Ult")
+                .field("application.id", "tiktok-ult")
+                .field("media.role", "video")
+                .build())
+            .build()
+            .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
+            .expect("audio sink");
+        playbin.set_property("audio-sink", &audio_sink);
+
+        // Notifications may arrive on PulseAudio's thread. Post to the bus;
+        // the local bus watch below owns all access to GTK/Rc state.
+        for property in ["volume", "mute"] {
+            playbin.connect_notify(Some(property), |pb, _| {
+                let _ = pb.post_message(gst::message::Application::builder(
+                    gst::Structure::new_empty("ttu-audio-changed"),
+                ).build());
+            });
+        }
 
         let mut paintable = None;
         if video {
@@ -108,6 +134,10 @@ impl Player {
 
         let inner = Rc::new(Inner {
             playbin,
+            audio_sink,
+            audio_enabled: Cell::new(true),
+            has_video: video,
+            on_audio_changed: RefCell::new(None),
             paintable,
             urls: RefCell::new(Vec::new()),
             url_idx: Cell::new(0),
@@ -152,6 +182,14 @@ impl Player {
         use gst::MessageView;
         let i = &self.0;
         match msg.view() {
+            MessageView::Application(a) if a.structure().is_some_and(|s| s.name() == "ttu-audio-changed") => {
+                if i.audio_enabled.get() {
+                    if let Some(cb) = i.on_audio_changed.borrow().as_ref() {
+                        let (volume, muted) = self.audio_settings();
+                        cb(volume, muted);
+                    }
+                }
+            }
             MessageView::Eos(_) => {
                 if i.looping.get() && !i.live.get() {
                     let _ = i.playbin.seek_simple(
@@ -178,7 +216,7 @@ impl Player {
                 }
             }
             MessageView::Buffering(b) => {
-                if i.live.get() {
+                if i.live.get() || (!i.has_video && !i.audio_enabled.get()) {
                     return;
                 }
                 if b.percent() < 100 {
@@ -192,7 +230,15 @@ impl Player {
     }
 
     fn apply_state(&self) {
-        let st = if self.0.want_playing.get() { gst::State::Playing } else { gst::State::Paused };
+        // An audio-only slideshow has no video to preroll. With every stream
+        // disabled, demuxers can report not-linked; defer it until activation.
+        let st = if !self.0.has_video && !self.0.audio_enabled.get() {
+            gst::State::Null
+        } else if self.0.want_playing.get() {
+            gst::State::Playing
+        } else {
+            gst::State::Paused
+        };
         let _ = self.0.playbin.set_state(st);
     }
 
@@ -295,7 +341,47 @@ impl Player {
     }
 
     pub fn set_volume(&self, v: f64) {
-        self.0.playbin.set_property("volume", v.clamp(0.0, 1.0));
+        if v.is_finite() {
+            self.0.playbin.set_property("volume", v.clamp(0.0, 10.0));
+        }
+    }
+
+    pub fn audio_settings(&self) -> (f64, bool) {
+        (self.0.playbin.property("volume"), self.0.playbin.property("mute"))
+    }
+
+    pub fn on_audio_changed(&self, f: impl Fn(f64, bool) + 'static) {
+        *self.0.on_audio_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Keep video decoded/prerolled, but release the inactive audio device.
+    /// Muting alone still leaves a stream in the system mixer.
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        let i = &self.0;
+        if i.audio_enabled.replace(enabled) == enabled {
+            return;
+        }
+        if !enabled {
+            // Close synchronously before the next page can acquire its stream.
+            i.audio_sink.set_locked_state(true);
+            let _ = i.audio_sink.set_state(gst::State::Null);
+        } else {
+            i.audio_sink.set_locked_state(false);
+        }
+        if !i.has_video {
+            if !enabled {
+                let _ = i.playbin.set_state(gst::State::Null);
+            }
+            return;
+        }
+        let flags = i.playbin.property_value("flags");
+        let class = glib::FlagsClass::with_type(flags.type_()).expect("play flags");
+        let flags = if enabled {
+            class.set_by_nick(flags, "audio")
+        } else {
+            class.unset_by_nick(flags, "audio")
+        }.expect("audio flag");
+        i.playbin.set_property_from_value("flags", &flags);
     }
 
     pub fn set_rate(&self, rate: f64) {

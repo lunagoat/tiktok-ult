@@ -24,6 +24,7 @@ struct Inner {
     loader: RefCell<Option<Loader>>,
     loading: Cell<bool>,
     exhausted: Cell<bool>,
+    generation: Cell<u64>,
     empty_text: RefCell<String>,
 }
 
@@ -74,6 +75,7 @@ impl VideoGrid {
             loader: RefCell::new(None),
             loading: Cell::new(false),
             exhausted: Cell::new(false),
+            generation: Cell::new(0),
             empty_text: RefCell::new("No videos yet".into()),
         });
         let w = Rc::downgrade(&inner);
@@ -81,6 +83,9 @@ impl VideoGrid {
             let Some(i) = w.upgrade() else { return };
             let idx = child.index().max(0) as usize;
             let items = i.items.borrow().clone();
+            if idx >= items.len() {
+                return;
+            }
             let loader = i.loader.borrow().clone();
             feed::push_feed(&i.ctx, &i.title, items, idx, loader);
         });
@@ -111,6 +116,7 @@ impl VideoGrid {
         let i = &self.0;
         i.items.borrow_mut().clear();
         i.flow.remove_all();
+        i.generation.set(i.generation.get().wrapping_add(1));
         i.exhausted.set(false);
         i.loading.set(false);
         i.status.set_visible(false);
@@ -170,9 +176,13 @@ impl VideoGrid {
         i.spinner.set_visible(true);
         i.status.set_visible(false);
         let w = self.weak();
+        let generation = i.generation.get();
         glib::spawn_future_local(async move {
             let r = loader().await;
             let Some(inner) = w.upgrade() else { return };
+            if inner.generation.get() != generation {
+                return;
+            }
             let g = VideoGrid(inner);
             g.0.loading.set(false);
             g.0.spinner.set_visible(false);

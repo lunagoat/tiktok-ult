@@ -20,6 +20,171 @@ use crate::model::{s, Item};
 const TAB: &str = "dm";
 const URL: &str = "https://www.tiktok.com/messages";
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conversation {
+    pub index: i64,
+    pub name: String,
+    pub preview: String,
+    pub time: String,
+    pub avatar: String,
+}
+
+thread_local! {
+    static RECENT_CONVERSATIONS: RefCell<Vec<Conversation>> = RefCell::new(Vec::new());
+}
+
+pub fn cached_conversations() -> Vec<Conversation> {
+    RECENT_CONVERSATIONS.with(|c| c.borrow().clone())
+}
+
+pub fn update_cached_conversations(convs: Vec<Conversation>) {
+    if !convs.is_empty() {
+        RECENT_CONVERSATIONS.with(|c| *c.borrow_mut() = convs);
+    }
+}
+
+/// Fetch recent conversations from the TikTok messages page via the bridge.
+/// Uses cached conversations if available; otherwise ensures the dm tab is open
+/// and polls for the conversation list.
+pub async fn fetch_conversations(ctx: &Ctx) -> Result<Vec<Conversation>, String> {
+    let cached = cached_conversations();
+    if !cached.is_empty() {
+        return Ok(cached);
+    }
+    if !ctx.logged_in() {
+        return Ok(Vec::new());
+    }
+    let path = exec(ctx, "location.pathname").await.unwrap_or(Value::Null);
+    let on_messages = path.as_str().map(|p| p.starts_with("/messages")).unwrap_or(false);
+    if !on_messages {
+        ctx.bridge.aux(json!({"op": "open", "tab": TAB, "url": URL})).await?;
+    }
+    for _ in 0..12 {
+        pause(300).await;
+        if let Ok(Value::Array(rows)) = exec(ctx, LIST_JS).await {
+            if !rows.is_empty() {
+                let convs: Vec<Conversation> = rows
+                    .iter()
+                    .map(|r| Conversation {
+                        index: r.get("i").and_then(Value::as_i64).unwrap_or(0),
+                        name: s(r, "name"),
+                        preview: s(r, "preview"),
+                        time: s(r, "time"),
+                        avatar: s(r, "avatar"),
+                    })
+                    .collect();
+                update_cached_conversations(convs.clone());
+                return Ok(convs);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn select_conversation_js(index: Option<i64>, name: &str) -> String {
+    let index_expr = match index {
+        Some(i) => format!("{i}"),
+        None => "-1".to_string(),
+    };
+    let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(() => {{
+  let it = null;
+  const idx = {index_expr};
+  const all = [...document.querySelectorAll('[data-e2e="dm-new-conversation-item"]')];
+  if (idx >= 0 && idx < all.length) {{
+    it = all[idx];
+  }}
+  if (!it && {name_json}) {{
+    const want = {name_json}.toLowerCase().trim();
+    it = all.find(el => {{
+      const n = (el.querySelector('[data-e2e="dm-new-conversation-nickname"]')?.innerText || '').toLowerCase().trim();
+      return n === want;
+    }});
+  }}
+  if (!it) return '';
+  it.scrollIntoView({{ block: 'center' }});
+  const r = it.getBoundingClientRect();
+  return JSON.stringify({{ x: r.left + r.width / 3, y: r.top + r.height / 2 }});
+}})()"#
+    )
+}
+
+/// Send a post's share URL (and optional note) to a conversation via TikTok's messages page.
+pub async fn send_video_message(
+    ctx: &Ctx,
+    conversation_index: Option<i64>,
+    recipient_name: &str,
+    share_url: &str,
+    note: Option<&str>,
+) -> Result<(), String> {
+    let path = exec(ctx, "location.pathname").await.unwrap_or(Value::Null);
+    let on_messages = path.as_str().map(|p| p.starts_with("/messages")).unwrap_or(false);
+    if !on_messages {
+        ctx.bridge.aux(json!({"op": "open", "tab": TAB, "url": URL})).await?;
+        for _ in 0..12 {
+            pause(300).await;
+            if let Ok(Value::Array(rows)) = exec(ctx, LIST_JS).await {
+                if !rows.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut selected = false;
+    for _ in 0..10 {
+        let js = select_conversation_js(conversation_index, recipient_name);
+        if let Ok(at) = exec(ctx, &js).await {
+            if at.get("x").is_some() {
+                click_at(ctx, &at).await?;
+                selected = true;
+                break;
+            }
+        }
+        pause(250).await;
+    }
+    if !selected {
+        return Err(format!("Could not locate conversation with {recipient_name}"));
+    }
+
+    pause(350).await;
+    let mut editor_at = Value::Null;
+    for _ in 0..12 {
+        if let Ok(at) = exec(ctx, EDITOR_JS).await {
+            if at.get("x").is_some() {
+                editor_at = at;
+                break;
+            }
+        }
+        pause(200).await;
+    }
+    if editor_at.is_null() {
+        return Err(format!("Message input for {recipient_name} is not available"));
+    }
+
+    click_at(ctx, &editor_at).await?;
+    pause(150).await;
+    ctx.bridge.aux(json!({"op": "type", "tab": TAB, "text": share_url})).await?;
+    pause(120).await;
+    ctx.bridge.aux(json!({"op": "key", "tab": TAB, "key": "Enter"})).await?;
+
+    if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+        pause(300).await;
+        if let Ok(at) = exec(ctx, EDITOR_JS).await {
+            if at.get("x").is_some() {
+                let _ = click_at(ctx, &at).await;
+                pause(120).await;
+                let _ = ctx.bridge.aux(json!({"op": "type", "tab": TAB, "text": note.trim()})).await;
+                pause(120).await;
+                let _ = ctx.bridge.aux(json!({"op": "key", "tab": TAB, "key": "Enter"})).await;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Conversation list as JSON: [{i, name, preview, time, avatar}].
 const LIST_JS: &str = r#"(() => {
   const t = (e) => (e ? (e.innerText || '').trim() : '');
@@ -423,14 +588,26 @@ pub fn open(ctx: &Rc<Ctx>) {
                             last = sig;
                             list.remove_all();
                             let mut n = Vec::new();
+                            let mut convs = Vec::new();
                             for r in &rows {
                                 let name = s(r, "name");
+                                let preview = s(r, "preview");
+                                let time = s(r, "time");
+                                let avatar = s(r, "avatar");
+                                let idx = r.get("i").and_then(Value::as_i64).unwrap_or(0);
+                                convs.push(Conversation {
+                                    index: idx,
+                                    name: name.clone(),
+                                    preview: preview.clone(),
+                                    time: time.clone(),
+                                    avatar: avatar.clone(),
+                                });
                                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
                                 row.set_margin_top(9);
                                 row.set_margin_bottom(9);
                                 row.set_margin_start(14);
                                 row.set_margin_end(14);
-                                row.append(&images::avatar(&s(r, "avatar"), 48, &name));
+                                row.append(&images::avatar(&avatar, 48, &name));
                                 let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
                                 col.set_valign(gtk::Align::Center);
                                 col.set_hexpand(true);
@@ -438,20 +615,21 @@ pub fn open(ctx: &Rc<Ctx>) {
                                 nl.set_xalign(0.0);
                                 nl.set_ellipsize(pango::EllipsizeMode::End);
                                 nl.add_css_class("ttu-dm-name");
-                                let pl = gtk::Label::new(Some(&s(r, "preview").replace('\n', " ")));
+                                let pl = gtk::Label::new(Some(&preview.replace('\n', " ")));
                                 pl.set_xalign(0.0);
                                 pl.set_ellipsize(pango::EllipsizeMode::End);
                                 pl.add_css_class("dim-label");
                                 col.append(&nl);
                                 col.append(&pl);
                                 row.append(&col);
-                                let tl = gtk::Label::new(Some(&s(r, "time")));
+                                let tl = gtk::Label::new(Some(&time));
                                 tl.add_css_class("ttu-dm-time");
                                 tl.set_valign(gtk::Align::Center);
                                 row.append(&tl);
                                 list.append(&row);
                                 n.push(name);
                             }
+                            update_cached_conversations(convs);
                             *names.borrow_mut() = n;
                             if let Some(st) = status.upgrade() {
                                 st.set_visible(false);

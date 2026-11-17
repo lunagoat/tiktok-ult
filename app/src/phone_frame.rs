@@ -1,12 +1,12 @@
-//! Keeps its child in a centred, phone-shaped column: full height, width
-//! capped at height * MAX_ASPECT. In a narrow window the child simply fills.
+//! Centred column: 9:16 for ordinary screens, wider for the active feed video.
 
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
+use adw::prelude::*;
 
-/// Widest allowed width/height ratio (9:16).
-const MAX_ASPECT: f64 = 9.0 / 16.0;
+/// Baseline width/height ratio for ordinary screens and portrait videos.
+const BASE_ASPECT: f64 = 9.0 / 16.0;
 
 mod imp {
     use super::*;
@@ -14,6 +14,9 @@ mod imp {
     #[derive(Default)]
     pub struct PhoneFrame {
         pub child: std::cell::RefCell<Option<gtk::Widget>>,
+        pub aspect: std::cell::Cell<f64>,
+        pub target_aspect: std::cell::Cell<f64>,
+        pub animation: std::cell::RefCell<Option<adw::TimedAnimation>>,
     }
 
     #[glib::object_subclass]
@@ -25,6 +28,9 @@ mod imp {
 
     impl ObjectImpl for PhoneFrame {
         fn dispose(&self) {
+            if let Some(a) = self.animation.borrow_mut().take() {
+                a.pause();
+            }
             if let Some(c) = self.child.borrow_mut().take() {
                 c.unparent();
             }
@@ -45,7 +51,8 @@ mod imp {
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
             let Some(c) = self.child.borrow().clone() else { return };
             let (min_w, _, _, _) = c.measure(gtk::Orientation::Horizontal, -1);
-            let w = ((height as f64 * MAX_ASPECT).round() as i32).max(min_w).min(width);
+            let aspect = self.aspect.get().max(BASE_ASPECT);
+            let w = ((height as f64 * aspect).round() as i32).max(min_w).min(width);
             let x = (width - w) / 2;
             let t = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(x as f32, 0.0));
             c.allocate(w, height, -1, Some(t));
@@ -59,6 +66,28 @@ glib::wrapper! {
 }
 
 impl PhoneFrame {
+    pub fn set_media_aspect(&self, aspect: f64) {
+        let aspect = if aspect.is_finite() { aspect.max(BASE_ASPECT) } else { BASE_ASPECT };
+        let imp = self.imp();
+        if (imp.target_aspect.replace(aspect) - aspect).abs() < 0.001 {
+            return;
+        }
+        if let Some(a) = imp.animation.borrow_mut().take() {
+            a.pause();
+        }
+        let weak = self.downgrade();
+        let target = adw::CallbackAnimationTarget::new(move |value| {
+            if let Some(frame) = weak.upgrade() {
+                frame.imp().aspect.set(value);
+                frame.queue_allocate();
+            }
+        });
+        let animation = adw::TimedAnimation::new(self, imp.aspect.get().max(BASE_ASPECT), aspect, 180, target);
+        animation.set_easing(adw::Easing::EaseOutCubic);
+        animation.play();
+        *imp.animation.borrow_mut() = Some(animation);
+    }
+
     pub fn new(child: &impl IsA<gtk::Widget>) -> PhoneFrame {
         let f: PhoneFrame = glib::Object::new();
         child.set_parent(&f);

@@ -49,6 +49,7 @@ fn main() -> glib::ExitCode {
         return debug_call(&args);
     }
     detach_from_terminal();
+    install_crash_log();
     player::init();
     let mut flags = gtk::gio::ApplicationFlags::empty();
     if std::env::var_os("TTU_TEST").is_some() {
@@ -64,6 +65,38 @@ fn main() -> glib::ExitCode {
         build_ui(app);
     });
     app.run_with_args::<&str>(&[])
+}
+
+fn data_dir() -> std::path::PathBuf {
+    dirs::data_dir().unwrap_or_else(|| ".".into()).join("tiktok-ult")
+}
+
+/// stderr of the detached process: ~/.local/share/tiktok-ult/tiktok-ult.log
+/// (truncated each launch).
+fn log_file() -> Option<std::fs::File> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::File::create(dir.join("tiktok-ult.log")).ok()
+}
+
+/// Append panics (with a backtrace) to ~/.local/share/tiktok-ult/crash.log,
+/// since a detached instance has no terminal to print them to.
+fn install_crash_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(f, "--- panic at unix {now}: {info}\n{bt}\n");
+        }
+        default(info);
+    }));
 }
 
 /// When started from a terminal, relaunch in a new session with no ties to
@@ -85,7 +118,7 @@ fn detach_from_terminal() {
         .env("TTU_FOREGROUND", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(log_file().map(Stdio::from).unwrap_or_else(Stdio::null));
     // SAFETY: setsid is async-signal-safe and touches no shared state.
     unsafe {
         cmd.pre_exec(|| {
@@ -222,13 +255,14 @@ fn build_ui(app: &adw::Application) {
     toasts.set_child(Some(&nav));
     window.set_content(Some(&phone_frame::PhoneFrame::new(&toasts)));
 
+    let (saved_volume, saved_muted) = Ctx::load_audio();
     let ctx = Rc::new(Ctx {
         bridge: bridge.clone(),
         window: window.clone(),
         nav: nav.clone(),
         toasts,
-        muted: Cell::new(std::env::var_os("TTU_MUTED").is_some()),
-        volume: Cell::new(1.0),
+        muted: Cell::new(saved_muted),
+        volume: Cell::new(saved_volume),
         active_feed: RefCell::new(None),
         active_pager: RefCell::new(None),
         self_ref: RefCell::new(std::rc::Weak::new()),
@@ -333,7 +367,7 @@ fn build_ui(app: &adw::Application) {
         let (ctx, mute_btn) = (ctx.clone(), mute_btn.clone());
         Rc::new(move || {
             let m = !ctx.muted.get();
-            ctx.muted.set(m);
+            ctx.store_audio(ctx.volume.get(), m);
             mute_btn.set_child(Some(&icons::image(if m { "mute" } else { "volume" }, "#ffffff", 22)));
             if let Some(f) = ctx.active_feed.borrow().as_ref() {
                 f.apply_audio();

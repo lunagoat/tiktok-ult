@@ -24,6 +24,38 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    pub fn load_audio() -> (f64, bool) {
+        let saved = dirs::data_local_dir()
+            .and_then(|d| std::fs::read(d.join("tiktok-ult/audio.json")).ok())
+            .and_then(|b| serde_json::from_slice::<(f64, bool)>(&b).ok())
+            .filter(|(v, _)| v.is_finite() && (0.0..=10.0).contains(v))
+            .unwrap_or((1.0, false));
+        (saved.0, saved.1 || std::env::var_os("TTU_MUTED").is_some())
+    }
+
+    pub fn store_audio(&self, volume: f64, muted: bool) {
+        if !volume.is_finite() {
+            return;
+        }
+        let volume = volume.clamp(0.0, 10.0);
+        let old_volume = self.volume.replace(volume);
+        let old_muted = self.muted.replace(muted);
+        let changed = old_volume != volume || old_muted != muted;
+        if !changed {
+            return;
+        }
+        if let Some(dir) = dirs::data_local_dir().map(|d| d.join("tiktok-ult")) {
+            let result = (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("audio.json.tmp"), serde_json::to_vec(&(volume, muted))?)?;
+                std::fs::rename(dir.join("audio.json.tmp"), dir.join("audio.json"))
+            })();
+            if let Err(e) = result {
+                eprintln!("Could not save audio settings: {e}");
+            }
+        }
+    }
+
     pub fn rc(&self) -> Rc<Ctx> {
         self.self_ref.borrow().upgrade().expect("ctx alive")
     }

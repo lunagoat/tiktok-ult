@@ -1,14 +1,86 @@
-//! Share sheet: copy link, download, open in browser.
+//! Share sheet: send to friends, copy link, download, open in browser.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{glib, pango};
 
 use crate::ctx::Ctx;
 use crate::icons;
+use crate::images;
 use crate::model::Item;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipient {
+    pub id: String,
+    pub name: String,
+    pub username: Option<String>,
+    pub avatar: String,
+    pub conversation_index: Option<i64>,
+}
+
+fn install_css() {
+    thread_local! {
+        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if INSTALLED.with(|i| i.replace(true)) {
+        return;
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        r#"
+        .ttu-share-title {
+            font-size: 14.5px;
+            font-weight: 700;
+            color: #ffffff;
+        }
+        .ttu-share-check {
+            background-color: #fe2c55;
+            border-radius: 999px;
+            border: 2px solid #000000;
+            min-width: 18px;
+            min-height: 18px;
+        }
+        .ttu-share-name {
+            font-size: 11.5px;
+            color: rgba(255, 255, 255, 0.75);
+        }
+        .ttu-share-chip {
+            padding: 4px;
+            border-radius: 12px;
+            background: transparent;
+        }
+        .ttu-share-chip:hover {
+            background: rgba(255, 255, 255, 0.08);
+        }
+        .ttu-share-more-circle {
+            background: rgba(255, 255, 255, 0.10);
+            border-radius: 999px;
+        }
+        .ttu-share-more-circle:hover {
+            background: rgba(255, 255, 255, 0.16);
+        }
+        .ttu-share-search-row {
+            padding: 6px 10px;
+            border-radius: 10px;
+        }
+        .ttu-share-search-row:hover {
+            background-color: rgba(255, 255, 255, 0.08);
+        }
+        "#,
+    );
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
 
 fn row(icon: &str, title: &str, subtitle: &str) -> adw::ActionRow {
     let r = adw::ActionRow::new();
@@ -32,7 +104,6 @@ pub fn download_dir() -> PathBuf {
 pub fn download(ctx: &Rc<Ctx>, item: &Item) {
     let dir = download_dir();
     let base = format!("{}_{}", item.author.unique_id, item.id);
-    // (candidate urls, file name) per file to save.
     let mut jobs: Vec<(Vec<String>, String)> = Vec::new();
     if item.is_photo() {
         for (i, p) in item.photos.iter().enumerate() {
@@ -82,16 +153,172 @@ pub fn download(ctx: &Rc<Ctx>, item: &Item) {
     });
 }
 
+fn recipient_chip(
+    recipient: &Recipient,
+    selected: bool,
+    on_toggle: impl Fn() + 'static,
+) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.add_css_class("flat");
+    btn.add_css_class("ttu-share-chip");
+    btn.set_focus_on_click(false);
+    btn.set_tooltip_text(Some(&recipient.name));
+
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    col.set_halign(gtk::Align::Center);
+    col.set_valign(gtk::Align::Center);
+    col.set_size_request(62, 74);
+
+    let overlay = gtk::Overlay::new();
+    let av = images::avatar(&recipient.avatar, 48, &recipient.name);
+    av.set_halign(gtk::Align::Center);
+    overlay.set_child(Some(&av));
+
+    let check_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    check_box.set_size_request(18, 18);
+    check_box.set_halign(gtk::Align::End);
+    check_box.set_valign(gtk::Align::End);
+    check_box.add_css_class("ttu-share-check");
+    let check_icon = icons::image("check", "#ffffff", 14);
+    check_icon.set_halign(gtk::Align::Center);
+    check_icon.set_valign(gtk::Align::Center);
+    check_box.append(&check_icon);
+    check_box.set_visible(selected);
+    overlay.add_overlay(&check_box);
+
+    col.append(&overlay);
+
+    let lbl = gtk::Label::new(Some(&recipient.name));
+    lbl.set_ellipsize(pango::EllipsizeMode::End);
+    lbl.set_max_width_chars(8);
+    lbl.set_single_line_mode(true);
+    lbl.set_xalign(0.5);
+    lbl.add_css_class("ttu-share-name");
+    col.append(&lbl);
+
+    btn.set_child(Some(&col));
+    btn.connect_clicked(move |_| on_toggle());
+    btn
+}
+
+fn more_chip(on_click: impl Fn() + 'static) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.add_css_class("flat");
+    btn.add_css_class("ttu-share-chip");
+    btn.set_focus_on_click(false);
+    btn.set_tooltip_text(Some("Search for more friends"));
+
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    col.set_halign(gtk::Align::Center);
+    col.set_valign(gtk::Align::Center);
+    col.set_size_request(62, 74);
+
+    let circle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    circle.set_size_request(48, 48);
+    circle.set_halign(gtk::Align::Center);
+    circle.set_valign(gtk::Align::Center);
+    circle.add_css_class("ttu-share-more-circle");
+    let ic = icons::image("search", "#ffffff", 20);
+    ic.set_halign(gtk::Align::Center);
+    ic.set_valign(gtk::Align::Center);
+    circle.append(&ic);
+    col.append(&circle);
+
+    let lbl = gtk::Label::new(Some("More"));
+    lbl.set_xalign(0.5);
+    lbl.add_css_class("ttu-share-name");
+    col.append(&lbl);
+
+    btn.set_child(Some(&col));
+    btn.connect_clicked(move |_| on_click());
+    btn
+}
+
 pub fn open(ctx: &Rc<Ctx>, item: &Item) {
+    install_css();
+
     let dialog = adw::Dialog::new();
     dialog.set_title("Share");
     dialog.set_presentation_mode(adw::DialogPresentationMode::BottomSheet);
     dialog.set_content_width(420);
 
+    let main_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
+    // Header label: Send to
+    let send_title = gtk::Label::new(Some("Send to"));
+    send_title.add_css_class("ttu-share-title");
+    send_title.set_xalign(0.0);
+    send_title.set_margin_start(16);
+    send_title.set_margin_top(12);
+    send_title.set_margin_bottom(6);
+    main_box.append(&send_title);
+
+    // Horizontal strip for recent conversation recipients
+    let strip_sw = gtk::ScrolledWindow::new();
+    strip_sw.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    strip_sw.set_margin_start(10);
+    strip_sw.set_margin_end(10);
+    let strip_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    strip_sw.set_child(Some(&strip_box));
+    main_box.append(&strip_sw);
+
+    // Search entry (friends & chats)
+    let search_entry = gtk::SearchEntry::new();
+    search_entry.set_placeholder_text(Some("Search friends or chats…"));
+    search_entry.set_margin_start(14);
+    search_entry.set_margin_end(14);
+    search_entry.set_margin_top(8);
+    search_entry.set_margin_bottom(4);
+    main_box.append(&search_entry);
+
+    // Search results container (scrollable list)
+    let search_results_sw = gtk::ScrolledWindow::new();
+    search_results_sw.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    search_results_sw.set_max_content_height(160);
+    search_results_sw.set_propagate_natural_height(true);
+    search_results_sw.set_margin_start(14);
+    search_results_sw.set_margin_end(14);
+    search_results_sw.set_margin_bottom(6);
+    search_results_sw.set_visible(false);
+
+    let search_list = gtk::ListBox::new();
+    search_list.set_selection_mode(gtk::SelectionMode::None);
+    search_list.add_css_class("boxed-list");
+    search_results_sw.set_child(Some(&search_list));
+    main_box.append(&search_results_sw);
+
+    // Note input and Send button row
+    let action_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    action_box.set_margin_start(14);
+    action_box.set_margin_end(14);
+    action_box.set_margin_top(4);
+    action_box.set_margin_bottom(6);
+    action_box.set_visible(false);
+
+    let note_entry = gtk::Entry::new();
+    note_entry.set_placeholder_text(Some("Add a note…"));
+    note_entry.set_hexpand(true);
+    action_box.append(&note_entry);
+
+    let send_btn = gtk::Button::with_label("Send");
+    send_btn.add_css_class("suggested-action");
+    send_btn.add_css_class("pill");
+    send_btn.set_sensitive(false);
+    action_box.append(&send_btn);
+    main_box.append(&action_box);
+
+    // Separator between Send-to section and general actions
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.set_margin_top(8);
+    sep.set_margin_bottom(8);
+    sep.set_margin_start(14);
+    sep.set_margin_end(14);
+    main_box.append(&sep);
+
+    // Existing action rows
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
     list.add_css_class("boxed-list");
-    list.set_margin_top(12);
     list.set_margin_bottom(18);
     list.set_margin_start(14);
     list.set_margin_end(14);
@@ -103,11 +330,13 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
         &format!("To {}", download_dir().display()),
     );
     let web = row("browser", "Open in browser", "");
+    let tt = row("browser", "Open in TikTok web window", "TikTok's own page, signed in as you");
     list.append(&copy);
     list.append(&dl);
     list.append(&web);
-    let tt = row("browser", "Open in TikTok web window", "TikTok's own page, signed in as you");
     list.append(&tt);
+    main_box.append(&list);
+
     let (c, d, it) = (ctx.clone(), dialog.clone(), item.clone());
     tt.connect_activated(move |_| {
         c.bridge.show(Some(&it.share_url()));
@@ -131,9 +360,412 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
         d.close();
     });
 
+    // Recipient list and selection state
+    let known_recipients: Rc<RefCell<Vec<Recipient>>> = Rc::new(RefCell::new(Vec::new()));
+    let selected_ids: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+    let selected_recipients: Rc<RefCell<Vec<Recipient>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // Populate initial list from caches
+    {
+        let mut list = known_recipients.borrow_mut();
+        for cv in crate::dm::cached_conversations() {
+            list.push(Recipient {
+                id: format!("dm:{}", cv.index),
+                name: cv.name,
+                username: None,
+                avatar: cv.avatar,
+                conversation_index: Some(cv.index),
+            });
+        }
+        for u in crate::inbox::recent_users() {
+            let name = if u.nickname.is_empty() { u.unique_id.clone() } else { u.nickname.clone() };
+            if !list.iter().any(|r| r.name == name) {
+                list.push(Recipient {
+                    id: format!("user:{}", u.unique_id),
+                    name,
+                    username: Some(u.unique_id),
+                    avatar: u.avatar,
+                    conversation_index: None,
+                });
+            }
+        }
+    }
+
+    // Function to re-render the strip
+    let refresh_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let refresh_strip: Rc<dyn Fn()> = {
+        let strip_box = strip_box.clone();
+        let known_recipients = known_recipients.clone();
+        let selected_ids = selected_ids.clone();
+        let search_entry = search_entry.clone();
+        let action_box = action_box.clone();
+        let send_btn = send_btn.clone();
+        let selected_recipients = selected_recipients.clone();
+        let is_logged_in = ctx.logged_in();
+        let ctx = ctx.clone();
+        let slot = refresh_slot.clone();
+
+        Rc::new(move || {
+            while let Some(c) = strip_box.first_child() {
+                strip_box.remove(&c);
+            }
+
+            if !is_logged_in {
+                let log_in_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                log_in_box.set_margin_start(6);
+                log_in_box.set_margin_top(8);
+                log_in_box.set_margin_bottom(8);
+                let lbl = gtk::Label::new(Some("Log in to send videos to friends"));
+                lbl.add_css_class("dim-label");
+                let b = gtk::Button::with_label("Log in");
+                b.add_css_class("suggested-action");
+                b.add_css_class("pill");
+                let c = ctx.clone();
+                b.connect_clicked(move |_| c.start_login());
+                log_in_box.append(&lbl);
+                log_in_box.append(&b);
+                strip_box.append(&log_in_box);
+                return;
+            }
+
+            let recipients = known_recipients.borrow().clone();
+            if recipients.is_empty() {
+                let loading = gtk::Label::new(Some("Loading friends…"));
+                loading.add_css_class("dim-label");
+                loading.set_margin_start(12);
+                strip_box.append(&loading);
+            } else {
+                for r in &recipients {
+                    let is_sel = selected_ids.borrow().contains(&r.id);
+                    let r_clone = r.clone();
+                    let selected_ids2 = selected_ids.clone();
+                    let selected_recipients2 = selected_recipients.clone();
+                    let action_box2 = action_box.clone();
+                    let send_btn2 = send_btn.clone();
+                    let slot2 = slot.clone();
+
+                    let chip = recipient_chip(r, is_sel, move || {
+                        let mut ids = selected_ids2.borrow_mut();
+                        let mut sels = selected_recipients2.borrow_mut();
+                        if ids.contains(&r_clone.id) {
+                            ids.remove(&r_clone.id);
+                            sels.retain(|x| x.id != r_clone.id);
+                        } else {
+                            ids.insert(r_clone.id.clone());
+                            sels.push(r_clone.clone());
+                        }
+                        let count = sels.len();
+                        action_box2.set_visible(count > 0);
+                        send_btn2.set_sensitive(count > 0);
+                        let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
+                        send_btn2.set_label(&label);
+                        if let Some(ref refresh) = *slot2.borrow() {
+                            refresh();
+                        }
+                    });
+                    strip_box.append(&chip);
+                }
+            }
+
+            let se = search_entry.clone();
+            let more = more_chip(move || {
+                se.grab_focus();
+            });
+            strip_box.append(&more);
+        })
+    };
+    *refresh_slot.borrow_mut() = Some(refresh_strip.clone());
+
+    refresh_strip();
+
+    // Background fetch if recent list is empty and user is logged in
+    if ctx.logged_in() {
+        let (c, known, refresh) = (ctx.clone(), known_recipients.clone(), refresh_strip.clone());
+        glib::spawn_future_local(async move {
+            let mut changed = false;
+            if let Ok(convs) = crate::dm::fetch_conversations(&c).await {
+                if !convs.is_empty() {
+                    let mut list = known.borrow_mut();
+                    for cv in convs {
+                        let id = format!("dm:{}", cv.index);
+                        if !list.iter().any(|x| x.id == id) {
+                            list.push(Recipient {
+                                id,
+                                name: cv.name,
+                                username: None,
+                                avatar: cv.avatar,
+                                conversation_index: Some(cv.index),
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Ok(users) = crate::inbox::fetch_recent_users(&c).await {
+                if !users.is_empty() {
+                    let mut list = known.borrow_mut();
+                    for u in users {
+                        let id = format!("user:{}", u.unique_id);
+                        let name = if u.nickname.is_empty() { u.unique_id.clone() } else { u.nickname.clone() };
+                        if !list.iter().any(|x| x.name == name) {
+                            list.push(Recipient {
+                                id,
+                                name,
+                                username: Some(u.unique_id),
+                                avatar: u.avatar,
+                                conversation_index: None,
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                refresh();
+            }
+        });
+    }
+
+    // Helper to render a search result row
+    let add_search_row = {
+        let search_list = search_list.clone();
+        let selected_ids = selected_ids.clone();
+        let selected_recipients = selected_recipients.clone();
+        let known_recipients = known_recipients.clone();
+        let action_box = action_box.clone();
+        let send_btn = send_btn.clone();
+        let refresh_strip = refresh_strip.clone();
+
+        Rc::new(move |r: Recipient| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            row.add_css_class("ttu-share-search-row");
+
+            let av = images::avatar(&r.avatar, 38, &r.name);
+            av.set_valign(gtk::Align::Center);
+            row.append(&av);
+
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            col.set_hexpand(true);
+            col.set_valign(gtk::Align::Center);
+            let name_lbl = gtk::Label::new(Some(&r.name));
+            name_lbl.set_xalign(0.0);
+            name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            name_lbl.add_css_class("ttu-dm-name");
+            col.append(&name_lbl);
+
+            if let Some(ref un) = r.username {
+                let un_lbl = gtk::Label::new(Some(&format!("@{un}")));
+                un_lbl.set_xalign(0.0);
+                un_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                un_lbl.add_css_class("dim-label");
+                col.append(&un_lbl);
+            }
+            row.append(&col);
+
+            let check = icons::image("check", "#fe2c55", 20);
+            check.set_valign(gtk::Align::Center);
+            let is_sel = selected_ids.borrow().contains(&r.id);
+            check.set_visible(is_sel);
+            row.append(&check);
+
+            let lr = gtk::ListBoxRow::new();
+            lr.set_child(Some(&row));
+
+            let (r_clone, s_ids, s_recips, k_recips, a_box, s_btn, ref_strip) = (
+                r.clone(),
+                selected_ids.clone(),
+                selected_recipients.clone(),
+                known_recipients.clone(),
+                action_box.clone(),
+                send_btn.clone(),
+                refresh_strip.clone(),
+            );
+
+            let click = gtk::GestureClick::new();
+            click.connect_released(move |_, _, _, _| {
+                let mut ids = s_ids.borrow_mut();
+                let mut sels = s_recips.borrow_mut();
+                if ids.contains(&r_clone.id) {
+                    ids.remove(&r_clone.id);
+                    sels.retain(|x| x.id != r_clone.id);
+                    check.set_visible(false);
+                } else {
+                    ids.insert(r_clone.id.clone());
+                    sels.push(r_clone.clone());
+                    check.set_visible(true);
+                    let mut known = k_recips.borrow_mut();
+                    if !known.iter().any(|x| x.id == r_clone.id) {
+                        known.push(r_clone.clone());
+                    }
+                }
+                let count = sels.len();
+                a_box.set_visible(count > 0);
+                s_btn.set_sensitive(count > 0);
+                let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
+                s_btn.set_label(&label);
+                ref_strip();
+            });
+            lr.add_controller(click);
+
+            search_list.append(&lr);
+        })
+    };
+
+    // Search query input handler
+    let search_token = Rc::new(std::cell::Cell::new(0u64));
+    {
+        let search_results_sw = search_results_sw.clone();
+        let search_list = search_list.clone();
+        let known_recipients = known_recipients.clone();
+        let add_search_row = add_search_row.clone();
+        let ctx = ctx.clone();
+        let search_token = search_token.clone();
+
+        search_entry.connect_search_changed(move |entry| {
+            let q = entry.text().trim().to_string();
+            let token = search_token.get() + 1;
+            search_token.set(token);
+
+            while let Some(c) = search_list.first_child() {
+                search_list.remove(&c);
+            }
+
+            if q.is_empty() {
+                search_results_sw.set_visible(false);
+                return;
+            }
+
+            search_results_sw.set_visible(true);
+            let q_lower = q.to_lowercase();
+
+            // 1. Show immediate matches from known contacts
+            let mut seen_ids = HashSet::new();
+            for r in known_recipients.borrow().iter() {
+                let match_name = r.name.to_lowercase().contains(&q_lower);
+                let match_user = r.username.as_deref().unwrap_or("").to_lowercase().contains(&q_lower);
+                if match_name || match_user {
+                    seen_ids.insert(r.id.clone());
+                    add_search_row(r.clone());
+                }
+            }
+
+            // 2. If >= 2 characters, search TikTok users via API
+            if q.len() >= 2 {
+                let (c, q, search_token, add_search_row) =
+                    (ctx.clone(), q.clone(), search_token.clone(), add_search_row.clone());
+                glib::spawn_future_local(async move {
+                    glib::timeout_future(Duration::from_millis(250)).await;
+                    if search_token.get() != token {
+                        return;
+                    }
+                    if let Ok(page) = crate::api_search::users(&c.bridge, &q, "0", "").await {
+                        if search_token.get() != token {
+                            return;
+                        }
+                        for (author, _) in page.users {
+                            let id = format!("user:{}", author.unique_id);
+                            if seen_ids.insert(id.clone()) {
+                                add_search_row(Recipient {
+                                    id,
+                                    name: if author.nickname.is_empty() { author.unique_id.clone() } else { author.nickname },
+                                    username: Some(author.unique_id),
+                                    avatar: author.avatar,
+                                    conversation_index: None,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // Send action handler
+    let do_send: Rc<dyn Fn()> = {
+        let ctx = ctx.clone();
+        let dialog = dialog.clone();
+        let selected_recipients = selected_recipients.clone();
+        let note_entry = note_entry.clone();
+        let send_btn = send_btn.clone();
+        let item = item.clone();
+
+        Rc::new(move || {
+            let targets = selected_recipients.borrow().clone();
+            if targets.is_empty() {
+                return;
+            }
+            if !ctx.logged_in() {
+                ctx.toast("Log in to send videos");
+                return;
+            }
+            let note = note_entry.text().trim().to_string();
+            let note_opt = if note.is_empty() { None } else { Some(note) };
+            send_btn.set_sensitive(false);
+            send_btn.set_label("Sending…");
+            note_entry.set_sensitive(false);
+
+            let (c, d, it) = (ctx.clone(), dialog.clone(), item.clone());
+            let (send_btn_c, note_entry_c) = (send_btn.clone(), note_entry.clone());
+            glib::spawn_future_local(async move {
+                let mut errors = Vec::new();
+                let mut sent_count = 0;
+                let share_url = it.share_url();
+
+                for r in &targets {
+                    match crate::dm::send_video_message(
+                        &c,
+                        r.conversation_index,
+                        &r.name,
+                        &share_url,
+                        note_opt.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            sent_count += 1;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{}: {e}", r.name));
+                        }
+                    }
+                    glib::timeout_future(Duration::from_millis(250)).await;
+                }
+
+                if errors.is_empty() {
+                    if sent_count == 1 {
+                        c.toast(&format!("Sent to {}", targets[0].name));
+                    } else {
+                        c.toast(&format!("Sent to {sent_count} friends"));
+                    }
+                    d.close();
+                } else if sent_count > 0 {
+                    c.toast(&format!("Sent to {sent_count}, failed: {}", errors.join("; ")));
+                    d.close();
+                } else {
+                    c.toast(&format!("Couldn't send: {}", errors.join("; ")));
+                    send_btn_c.set_sensitive(true);
+                    let count = targets.len();
+                    let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
+                    send_btn_c.set_label(&label);
+                    note_entry_c.set_sensitive(true);
+                }
+            });
+        })
+    };
+
+    let send_action = do_send.clone();
+    send_btn.connect_clicked(move |_| (send_action)());
+    let send_action2 = do_send.clone();
+    note_entry.connect_activate(move |_| (send_action2)());
+
+    // Layout in dialog
+    let sw = gtk::ScrolledWindow::new();
+    sw.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    sw.set_child(Some(&main_box));
+
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
-    tv.set_content(Some(&list));
+    tv.set_content(Some(&sw));
     dialog.set_child(Some(&tv));
     dialog.present(Some(&ctx.window));
 }

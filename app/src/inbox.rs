@@ -131,6 +131,47 @@ fn notice_from(v: &Value) -> Notice {
     Notice { user, text, time, thumb }
 }
 
+thread_local! {
+    static RECENT_USERS: std::cell::RefCell<Vec<Author>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn recent_users() -> Vec<Author> {
+    RECENT_USERS.with(|u| u.borrow().clone())
+}
+
+pub fn remember_user(u: Author) {
+    if u.unique_id.is_empty() {
+        return;
+    }
+    RECENT_USERS.with(|users| {
+        let mut list = users.borrow_mut();
+        if !list.iter().any(|x| x.unique_id == u.unique_id) {
+            list.push(u);
+        }
+    });
+}
+
+pub async fn fetch_recent_users(ctx: &Ctx) -> Result<Vec<Author>, String> {
+    let cached = recent_users();
+    if !cached.is_empty() {
+        return Ok(cached);
+    }
+    if !ctx.logged_in() {
+        return Ok(Vec::new());
+    }
+    let (notices, _, _) = fetch(ctx, 0).await?;
+    let mut res = Vec::new();
+    for nt in notices {
+        if let Some(u) = nt.user {
+            remember_user(u.clone());
+            if !res.iter().any(|x: &Author| x.unique_id == u.unique_id) {
+                res.push(u);
+            }
+        }
+    }
+    Ok(res)
+}
+
 /// Fetch a page of notifications. Returns (notices, next max_time, has_more).
 async fn fetch(ctx: &Ctx, max_time: i64) -> Result<(Vec<Notice>, i64, bool), String> {
     let group = json!([{"count": 20, "is_mark_read": true, "group": 500, "max_time": max_time, "min_time": 0}]);
@@ -146,6 +187,11 @@ async fn fetch(ctx: &Ctx, max_time: i64) -> Result<(Vec<Notice>, i64, bool), Str
             if let Some(items) = l.get("notice_list").and_then(Value::as_array) {
                 out.extend(items.iter().map(notice_from));
             }
+        }
+    }
+    for nt in &out {
+        if let Some(ref u) = nt.user {
+            remember_user(u.clone());
         }
     }
     Ok((out, next, more))

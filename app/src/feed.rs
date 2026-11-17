@@ -26,6 +26,15 @@ const WHITE: &str = "#ffffff";
 const RED: &str = "#fe2c55";
 const YELLOW: &str = "#face15";
 
+fn format_time(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    if seconds >= 3600 {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
 // ---------------------------------------------------------------- FeedView
 
 pub struct FeedInner {
@@ -146,7 +155,14 @@ impl FeedView {
             if let Some(inner) = w.upgrade() {
                 inner.mapped.set(true);
                 let f = FeedView(inner);
-                *f.0.ctx.active_feed.borrow_mut() = Some(f.clone());
+                let previous = f.0.ctx.active_feed.borrow_mut().replace(f.clone());
+                if let Some(previous) = previous {
+                    // Stack/navigation transitions can keep both feeds mapped.
+                    // Release the old feed before the new one starts playing.
+                    if !Rc::ptr_eq(&previous.0, &f.0) {
+                        previous.sync_active();
+                    }
+                }
                 f.sync_active();
             }
         });
@@ -158,6 +174,7 @@ impl FeedView {
                 let mine = f.0.ctx.active_feed.borrow().as_ref().map(|a| Rc::ptr_eq(&a.0, &f.0)).unwrap_or(false);
                 if mine {
                     *f.0.ctx.active_feed.borrow_mut() = None;
+                    f.set_frame_aspect(9.0 / 16.0);
                 }
                 f.sync_active();
             }
@@ -194,6 +211,9 @@ impl FeedView {
         let n = items.len() as i32;
         *i.items.borrow_mut() = items;
         i.pager.reset(n, index as i32);
+        if n == 0 {
+            self.sync_active();
+        }
         self.set_status(if n == 0 { Status::Empty } else { Status::Hidden });
     }
 
@@ -204,6 +224,7 @@ impl FeedView {
         i.exhausted.set(false);
         i.loading.set(false);
         i.pager.reset(0, 0);
+        self.sync_active();
         self.load_more();
     }
 
@@ -307,9 +328,38 @@ impl FeedView {
     fn sync_active(&self) {
         let i = &self.0;
         let cur = i.pager.current();
-        let mapped = i.mapped.get();
+        let mapped = i.mapped.get() && i.ctx.active_feed.borrow().as_ref()
+            .is_some_and(|f| Rc::ptr_eq(&f.0, i));
+        // HashMap order is arbitrary: always release the outgoing stream first.
         for (idx, p) in i.pages.borrow().iter() {
-            p.set_active(mapped && *idx == cur);
+            if !mapped || *idx != cur {
+                p.set_active(false);
+            }
+        }
+        if mapped {
+            if let Some(p) = i.pages.borrow().get(&cur) {
+                p.set_active(true);
+            }
+            let aspect = self.current_page().map(|p| {
+                let item = p.item.borrow();
+                if item.is_photo() || item.video.width == 0 || item.video.height == 0 {
+                    9.0 / 16.0
+                } else {
+                    item.video.width as f64 / item.video.height as f64
+                }
+            }).unwrap_or(9.0 / 16.0);
+            self.set_frame_aspect(aspect);
+        }
+    }
+
+    fn set_frame_aspect(&self, aspect: f64) {
+        let mut ancestor = self.0.root.parent();
+        while let Some(widget) = ancestor {
+            if let Some(frame) = widget.downcast_ref::<crate::phone_frame::PhoneFrame>() {
+                frame.set_media_aspect(aspect);
+                break;
+            }
+            ancestor = widget.parent();
         }
     }
 
@@ -373,6 +423,7 @@ pub struct VideoPage {
     photo_pics: Vec<gtk::Picture>,
     pause_icon: gtk::Image,
     progress: gtk::Scale,
+    seek_time: gtk::Label,
     like_icon: gtk::Image,
     like_count: gtk::Label,
     save_icon: gtk::Image,
@@ -444,6 +495,7 @@ impl VideoPage {
         root.add_css_class("ttu-page");
         let is_photo = item.is_photo();
         let player = Player::new(!is_photo);
+        player.set_audio_enabled(false);
 
         // ---- media layer ----
         let mut picture = None;
@@ -640,6 +692,15 @@ impl VideoPage {
         progress.set_visible(!is_photo);
         root.add_overlay(&progress);
 
+        let seek_time = gtk::Label::new(None);
+        seek_time.add_css_class("ttu-seek-time");
+        seek_time.set_halign(gtk::Align::Center);
+        seek_time.set_valign(gtk::Align::End);
+        seek_time.set_margin_bottom(32);
+        seek_time.set_can_target(false);
+        seek_time.set_visible(false);
+        root.add_overlay(&seek_time);
+
         let page = Rc::new(VideoPage {
             root,
             ctx: ctx.clone(),
@@ -652,6 +713,7 @@ impl VideoPage {
             photo_pics,
             pause_icon,
             progress,
+            seek_time,
             like_icon,
             like_count,
             save_icon,
@@ -668,6 +730,14 @@ impl VideoPage {
         });
 
         // ---- behaviour ----
+        let w = Rc::downgrade(&page);
+        page.player.on_audio_changed(move |volume, muted| {
+            if let Some(p) = w.upgrade() {
+                if p.active.get() {
+                    p.ctx.store_audio(volume, muted);
+                }
+            }
+        });
         let w = Rc::downgrade(&page);
         page.player.on_first_frame(move || {
             if let Some(p) = w.upgrade() {
@@ -754,12 +824,34 @@ impl VideoPage {
         page.root.add_controller(click);
 
         // seeking
+        // Observe raw events without competing with GtkRange's drag gesture.
+        let events = gtk::EventControllerLegacy::new();
+        events.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = Rc::downgrade(&page);
+        events.connect_event(move |_, event| {
+            if let Some(p) = w.upgrade() {
+                match event.event_type() {
+                    gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin => {
+                        p.dragging_progress.set(true);
+                        p.show_seek_time(p.progress.value());
+                    }
+                    gtk::gdk::EventType::ButtonRelease | gtk::gdk::EventType::TouchEnd
+                    | gtk::gdk::EventType::TouchCancel => p.end_seek(),
+                    _ => {}
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        page.progress.add_controller(events);
         let w = Rc::downgrade(&page);
         page.progress.connect_change_value(move |_, _, v| {
             if let Some(p) = w.upgrade() {
                 let d = p.player.duration();
                 if d > 0.0 {
                     p.player.seek(v.clamp(0.0, 1.0) * d);
+                    if p.dragging_progress.get() {
+                        p.show_seek_time(v);
+                    }
                 }
             }
             glib::Propagation::Proceed
@@ -815,6 +907,20 @@ impl VideoPage {
         self.player.set_volume(self.ctx.volume.get());
     }
 
+    fn show_seek_time(&self, fraction: f64) {
+        let duration = self.player.duration();
+        if duration > 0.0 {
+            self.seek_time.set_text(&format!("{} / {}",
+                format_time(fraction.clamp(0.0, 1.0) * duration), format_time(duration)));
+            self.seek_time.set_visible(true);
+        }
+    }
+
+    fn end_seek(&self) {
+        self.dragging_progress.set(false);
+        self.seek_time.set_visible(false);
+    }
+
     /// Fit the video to the viewport: fill it when only a little would be
     /// cropped (like the phone app), letterbox otherwise.
     fn set_viewport(&self, w: i32, h: i32) {
@@ -840,12 +946,13 @@ impl VideoPage {
             self.user_paused.set(false);
             self.pause_icon.set_visible(false);
             self.apply_audio();
+            self.player.set_audio_enabled(true);
             self.player.play();
             let w = Rc::downgrade(self);
             let id = glib::timeout_add_local(Duration::from_millis(100), move || {
                 let Some(p) = w.upgrade() else { return glib::ControlFlow::Break };
                 let d = p.player.duration();
-                if d > 0.0 {
+                if d > 0.0 && !p.dragging_progress.get() {
                     p.progress.set_value(p.player.position() / d);
                 }
                 glib::ControlFlow::Continue
@@ -855,7 +962,11 @@ impl VideoPage {
             }
             self.start_slides();
         } else {
+            let (volume, muted) = self.player.audio_settings();
+            self.ctx.store_audio(volume, muted);
             self.player.pause();
+            self.player.set_audio_enabled(false);
+            self.end_seek();
             if self.player.has_media() && !self.item.borrow().is_photo() {
                 self.player.restart();
             }
@@ -1058,6 +1169,10 @@ impl VideoPage {
     }
 
     fn teardown(&self) {
+        if self.active.get() {
+            let (volume, muted) = self.player.audio_settings();
+            self.ctx.store_audio(volume, muted);
+        }
         self.active.set(false);
         for t in [&self.tick, &self.slide_timer, &self.click_timer] {
             if let Some(id) = t.borrow_mut().take() {

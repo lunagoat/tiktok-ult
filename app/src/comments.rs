@@ -565,6 +565,7 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item, on_count: impl Fn(i64) + 'static) {
             }
         }
     });
+    add_drag_pan(&sheet.scroll);
     let adjustment = sheet.scroll.vadjustment();
     let weak = Rc::downgrade(&sheet);
     adjustment.connect_value_changed(move |_| {
@@ -597,4 +598,117 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item, on_count: impl Fn(i64) + 'static) {
         }
     });
     dialog.present(Some(&ctx.window));
+}
+
+/// Click-and-drag panning with momentum for a mouse, which GTK's
+/// ScrolledWindow only does for touch. Runs in the capture phase so a drag
+/// may start on a row's buttons; it only claims the pointer past a small
+/// threshold, so plain clicks still reach them.
+fn add_drag_pan(scroll: &gtk::ScrolledWindow) {
+    struct Pan {
+        start: Cell<f64>,
+        claimed: Cell<bool>,
+        // Recent (time µs, offset) samples for the release velocity.
+        samples: RefCell<Vec<(i64, f64)>>,
+        velocity: Cell<f64>, // px/s, in adjustment units
+        last_frame: Cell<i64>,
+        tick: RefCell<Option<gtk::TickCallbackId>>,
+    }
+    let pan = Rc::new(Pan {
+        start: Cell::new(0.0),
+        claimed: Cell::new(false),
+        samples: RefCell::new(Vec::new()),
+        velocity: Cell::new(0.0),
+        last_frame: Cell::new(0),
+        tick: RefCell::new(None),
+    });
+    let stop_coast = |p: &Pan| {
+        if let Some(id) = p.tick.borrow_mut().take() {
+            id.remove();
+        }
+    };
+
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gtk::gdk::BUTTON_PRIMARY);
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (p, sw) = (pan.clone(), scroll.downgrade());
+    drag.connect_drag_begin(move |_, _, _| {
+        let Some(sw) = sw.upgrade() else { return };
+        stop_coast(&p);
+        p.claimed.set(false);
+        p.start.set(sw.vadjustment().value());
+        p.samples.borrow_mut().clear();
+    });
+    let (p, sw) = (pan.clone(), scroll.downgrade());
+    drag.connect_drag_update(move |g, _, dy| {
+        let Some(sw) = sw.upgrade() else { return };
+        if !p.claimed.get() {
+            if dy.abs() < 8.0 {
+                return;
+            }
+            p.claimed.set(true);
+            g.set_state(gtk::EventSequenceState::Claimed);
+        }
+        let a = sw.vadjustment();
+        a.set_value((p.start.get() - dy).clamp(a.lower(), a.upper() - a.page_size()));
+        let mut s = p.samples.borrow_mut();
+        s.push((glib::monotonic_time(), dy));
+        if s.len() > 6 {
+            s.remove(0);
+        }
+    });
+    let (p, sw) = (pan.clone(), scroll.downgrade());
+    drag.connect_drag_end(move |_, _, _| {
+        let Some(sw) = sw.upgrade() else { return };
+        if !p.claimed.replace(false) {
+            return;
+        }
+        let v = {
+            let s = p.samples.borrow();
+            match (s.first(), s.last()) {
+                (Some(a), Some(b)) if b.0 - a.0 > 0 && glib::monotonic_time() - b.0 < 80_000 => {
+                    -(b.1 - a.1) / ((b.0 - a.0) as f64 / 1e6)
+                }
+                _ => 0.0,
+            }
+        };
+        if v.abs() < 60.0 {
+            return;
+        }
+        p.velocity.set(v.clamp(-6000.0, 6000.0));
+        p.last_frame.set(0);
+        let p2 = p.clone();
+        let id = sw.add_tick_callback(move |w, clock| {
+            let sw = w.downcast_ref::<gtk::ScrolledWindow>().expect("scrolled window");
+            let now = clock.frame_time();
+            let last = p2.last_frame.replace(now);
+            if last == 0 {
+                return glib::ControlFlow::Continue;
+            }
+            let dt = (now - last) as f64 / 1e6;
+            let v = p2.velocity.get() * (-dt * 4.0).exp(); // friction
+            p2.velocity.set(v);
+            let a = sw.vadjustment();
+            let max = a.upper() - a.page_size();
+            let next = (a.value() + v * dt).clamp(a.lower(), max);
+            a.set_value(next);
+            if v.abs() < 20.0 || next <= a.lower() || next >= max {
+                p2.tick.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        *p.tick.borrow_mut() = Some(id);
+    });
+    scroll.add_controller(drag);
+
+    // A wheel/touchpad scroll stops the coast.
+    let scroll_ctl = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    scroll_ctl.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let p = pan.clone();
+    scroll_ctl.connect_scroll(move |_, _, _| {
+        stop_coast(&p);
+        glib::Propagation::Proceed
+    });
+    scroll.add_controller(scroll_ctl);
 }

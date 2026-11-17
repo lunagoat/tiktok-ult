@@ -40,14 +40,16 @@ pub fn open_by_name(ctx: &Rc<Ctx>, unique_id: &str) {
 pub fn me_tab(ctx: &Rc<Ctx>) -> gtk::Widget {
     let bin = adw::Bin::new();
     bin.add_css_class("ttu-page");
-    refresh_me_tab(ctx, &bin);
+    let refresh_generation = Rc::new(Cell::new(0u64));
+    refresh_me_tab(ctx, &bin, &refresh_generation);
 
     let w_bin = bin.downgrade();
     let c = ctx.clone();
+    let refresh_generation_for_event = refresh_generation.clone();
     ctx.bridge.subscribe(move |ev| {
         if let crate::bridge::Event::Login(_) = ev {
             if let Some(b) = w_bin.upgrade() {
-                refresh_me_tab(&c, &b);
+                refresh_me_tab(&c, &b, &refresh_generation_for_event);
             }
         }
     });
@@ -69,7 +71,10 @@ fn login_prompt(ctx: &Rc<Ctx>) -> gtk::Widget {
     page.upcast()
 }
 
-fn refresh_me_tab(ctx: &Rc<Ctx>, bin: &adw::Bin) {
+fn refresh_me_tab(ctx: &Rc<Ctx>, bin: &adw::Bin, generation: &Rc<Cell<u64>>) {
+    let request_generation = generation.get().wrapping_add(1);
+    generation.set(request_generation);
+
     if !ctx.logged_in() {
         bin.set_child(Some(&login_prompt(ctx)));
         return;
@@ -83,31 +88,37 @@ fn refresh_me_tab(ctx: &Rc<Ctx>, bin: &adw::Bin) {
 
     let c = ctx.clone();
     let w_bin = bin.downgrade();
+    let generation = generation.clone();
     glib::spawn_future_local(async move {
         match crate::api_profile::own_user(&c.bridge).await {
             Ok(author) => {
-                if let Some(b) = w_bin.upgrade() {
-                    let widget = build_profile_page(&c, &author, true);
-                    b.set_child(Some(&widget));
+                if generation.get() == request_generation {
+                    if let Some(b) = w_bin.upgrade() {
+                        let widget = build_profile_page(&c, &author, true);
+                        b.set_child(Some(&widget));
+                    }
                 }
             }
             Err(e) => {
-                if let Some(b) = w_bin.upgrade() {
-                    let page = adw::StatusPage::new();
-                    page.set_title("Profile");
-                    page.set_description(Some(&format!("Could not load profile: {e}")));
-                    let btn = gtk::Button::with_label("Try again");
-                    btn.add_css_class("pill");
-                    btn.set_halign(gtk::Align::Center);
-                    let c2 = c.clone();
-                    let w_bin2 = b.downgrade();
-                    btn.connect_clicked(move |_| {
-                        if let Some(b2) = w_bin2.upgrade() {
-                            refresh_me_tab(&c2, &b2);
-                        }
-                    });
-                    page.set_child(Some(&btn));
-                    b.set_child(Some(&page));
+                if generation.get() == request_generation {
+                    if let Some(b) = w_bin.upgrade() {
+                        let page = adw::StatusPage::new();
+                        page.set_title("Profile");
+                        page.set_description(Some(&format!("Could not load profile: {e}")));
+                        let btn = gtk::Button::with_label("Try again");
+                        btn.add_css_class("pill");
+                        btn.set_halign(gtk::Align::Center);
+                        let c2 = c.clone();
+                        let w_bin2 = b.downgrade();
+                        let generation2 = generation.clone();
+                        btn.connect_clicked(move |_| {
+                            if let Some(b2) = w_bin2.upgrade() {
+                                refresh_me_tab(&c2, &b2, &generation2);
+                            }
+                        });
+                        page.set_child(Some(&btn));
+                        b.set_child(Some(&page));
+                    }
                 }
             }
         }
