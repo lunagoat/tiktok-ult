@@ -51,7 +51,7 @@ impl Pane {
         let label = gtk::Label::new(None);
         label.set_wrap(true);
         label.set_justify(gtk::Justification::Center);
-        label.add_css_class("ttu-s-status");
+        label.add_css_class("ttu-status");
 
         let login = gtk::Button::with_label("Log in");
         login.add_css_class("pill");
@@ -540,6 +540,9 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
     root.append(&stack);
 
     let current: Rc<RefCell<Option<Rc<Inner>>>> = Rc::new(RefCell::new(None));
+    // Result tab that is selected, so the suggestion list knows which page to
+    // go back to once it is dismissed.
+    let active: Rc<Cell<usize>> = Rc::new(Cell::new(0));
 
     // Weak back-references to the segment buttons: their click handlers must
     // not keep the buttons (and so the whole page) alive.
@@ -547,9 +550,11 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
     for (i, b) in buttons.iter().enumerate() {
         let (st, cur) = (stack.clone(), current.clone());
         let weaks = weaks.clone();
+        let act = active.clone();
         b.connect_clicked(move |_| {
             seg_set_active(&weaks, i);
             st.set_visible_child_name(TAB_KEYS[i]);
+            act.set(i);
             let inner = cur.borrow().clone();
             if let Some(inner) = inner {
                 Inner::ensure(&inner, which_of(i));
@@ -560,10 +565,11 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
     {
         let (c, st, cur) = (ctx.clone(), stack.clone(), current.clone());
         let (buttons, seg) = (buttons.clone(), seg.clone());
+        let act = active.clone();
         entry.connect_activate(move |e| {
             let q = e.text().trim().to_string();
             if !q.is_empty() {
-                run(&c, &st, &cur, &seg, &buttons, &q);
+                run(&c, &st, &cur, &seg, &buttons, &act, &q);
             }
         });
     }
@@ -589,18 +595,38 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
         {
             let (c, st, seg, list) = (ctx.clone(), stack.clone(), seg.clone(), list.clone());
             let (seq, shown, words) = (seq.clone(), shown.clone(), words.clone());
+            let (cur, act) = (current.clone(), active.clone());
             entry.connect_search_changed(move |e| {
                 let n = seq.get() + 1;
                 seq.set(n);
                 let q = e.text().trim().to_string();
                 if q.is_empty() || q == *shown.borrow() {
+                    // Clearing the entry (or retyping the query whose results
+                    // are showing) must not leave an older suggestion list on
+                    // screen.
+                    restore_view(&st, &seg, &cur, act.get());
                     return;
                 }
                 let (bridge, st, seg, list) = (c.bridge.clone(), st.clone(), seg.clone(), list.clone());
                 let (seq, words) = (seq.clone(), words.clone());
+                let (cur, act) = (cur.clone(), act.clone());
                 glib::spawn_future_local(async move {
-                    let Ok(found) = api_search::suggest(&bridge, &q).await else { return };
-                    if seq.get() != n || found.is_empty() {
+                    let found = match api_search::suggest(&bridge, &q).await {
+                        Ok(found) => found,
+                        Err(_) => {
+                            // A failed/slow answer for this text leaves no
+                            // suggestions at all, so drop the previous list.
+                            if seq.get() == n {
+                                restore_view(&st, &seg, &cur, act.get());
+                            }
+                            return;
+                        }
+                    };
+                    if seq.get() != n {
+                        return;
+                    }
+                    if found.is_empty() {
+                        restore_view(&st, &seg, &cur, act.get());
                         return;
                     }
                     list.remove_all();
@@ -636,6 +662,7 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
         {
             let (c, st, cur) = (ctx.clone(), stack.clone(), current.clone());
             let (buttons, seg, entry) = (buttons.clone(), seg.clone(), entry.downgrade());
+            let act = active.clone();
             list.connect_row_activated(move |_, row| {
                 let Some(q) = words.borrow().get(row.index().max(0) as usize).cloned() else { return };
                 seq.set(seq.get() + 1);
@@ -644,7 +671,7 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
                     e.set_text(&q);
                     e.set_position(-1);
                 }
-                run(&c, &st, &cur, &seg, &buttons, &q);
+                run(&c, &st, &cur, &seg, &buttons, &act, &q);
             });
         }
     }
@@ -667,7 +694,7 @@ pub fn open(ctx: &Rc<Ctx>, query: Option<&str>) {
     if let Some(q) = query {
         let q = q.trim();
         if !q.is_empty() {
-            run(ctx, &stack, &current, &seg, &buttons, q);
+            run(ctx, &stack, &current, &seg, &buttons, &active, q);
         }
     }
 }
@@ -699,12 +726,39 @@ fn seg_set_active(weaks: &[glib::WeakRef<gtk::Button>], active: usize) {
     }
 }
 
+/// Leave the suggestion list (if it is what is on screen) and show the
+/// results page that was visible before suggestions started, or the hint page
+/// when no search has run yet.
+fn restore_view(
+    stack: &gtk::Stack,
+    seg: &gtk::Box,
+    current: &Rc<RefCell<Option<Rc<Inner>>>>,
+    active: usize,
+) {
+    if stack.visible_child_name().as_deref() != Some("sug") {
+        return;
+    }
+    let has_results = current.borrow().is_some();
+    seg.set_visible(has_results);
+    if !has_results {
+        if stack.child_by_name("hint").is_some() {
+            stack.set_visible_child_name("hint");
+        }
+        return;
+    }
+    let name = TAB_KEYS[active.min(TAB_KEYS.len() - 1)];
+    if stack.child_by_name(name).is_some() {
+        stack.set_visible_child_name(name);
+    }
+}
+
 fn run(
     ctx: &Rc<Ctx>,
     stack: &gtk::Stack,
     current: &Rc<RefCell<Option<Rc<Inner>>>>,
     seg: &gtk::Box,
     buttons: &[gtk::Button; 3],
+    active: &Rc<Cell<usize>>,
     query: &str,
 ) {
     for name in ["hint", "top", "videos", "users"] {
@@ -719,6 +773,7 @@ fn run(
     *current.borrow_mut() = Some(inner.clone());
 
     seg.set_visible(true);
+    active.set(0);
     for (i, b) in buttons.iter().enumerate() {
         if i == 0 {
             b.add_css_class("active");

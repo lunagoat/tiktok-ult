@@ -26,12 +26,16 @@ pub fn init() {
     gstgtk4::plugin_register_static().expect("gtk4paintablesink");
 }
 
+type Callback = Rc<dyn Fn()>;
+type ErrorCallback = Rc<dyn Fn(&str)>;
+type AudioCallback = Rc<dyn Fn(f64, bool)>;
+
 struct Inner {
     playbin: gst::Element,
     audio_sink: gst::Element,
     audio_enabled: Cell<bool>,
     has_video: bool,
-    on_audio_changed: RefCell<Option<Box<dyn Fn(f64, bool)>>>,
+    on_audio_changed: RefCell<Option<AudioCallback>>,
     paintable: Option<gdk::Paintable>,
     urls: RefCell<Vec<String>>,
     url_idx: Cell<usize>,
@@ -39,9 +43,10 @@ struct Inner {
     looping: Cell<bool>,
     live: Cell<bool>,
     started: Cell<bool>,
-    on_first_frame: RefCell<Option<Box<dyn Fn()>>>,
-    on_error: RefCell<Option<Box<dyn Fn(&str)>>>,
-    on_eos: RefCell<Option<Box<dyn Fn()>>>,
+    buffering: Cell<bool>,
+    on_first_frame: RefCell<Option<Callback>>,
+    on_error: RefCell<Option<ErrorCallback>>,
+    on_eos: RefCell<Option<Callback>>,
     watch: RefCell<Option<gst::bus::BusWatchGuard>>,
     /// ffmpeg remuxer feeding a LIVE stream (see `load_live`).
     remux: RefCell<Option<std::process::Child>>,
@@ -145,6 +150,7 @@ impl Player {
             looping: Cell::new(true),
             live: Cell::new(false),
             started: Cell::new(false),
+            buffering: Cell::new(false),
             on_first_frame: RefCell::new(None),
             on_error: RefCell::new(None),
             on_eos: RefCell::new(None),
@@ -157,7 +163,8 @@ impl Player {
             p.connect_invalidate_contents(move |_| {
                 if let Some(i) = weak.upgrade() {
                     if !i.started.replace(true) {
-                        if let Some(cb) = i.on_first_frame.borrow().as_ref() {
+                        let callback = i.on_first_frame.borrow().clone();
+                        if let Some(cb) = callback {
                             cb();
                         }
                     }
@@ -180,11 +187,15 @@ impl Player {
 
     fn on_message(&self, msg: &gst::Message) {
         use gst::MessageView;
+        if !self.has_media() {
+            return;
+        }
         let i = &self.0;
         match msg.view() {
             MessageView::Application(a) if a.structure().is_some_and(|s| s.name() == "ttu-audio-changed") => {
                 if i.audio_enabled.get() {
-                    if let Some(cb) = i.on_audio_changed.borrow().as_ref() {
+                    let callback = i.on_audio_changed.borrow().clone();
+                    if let Some(cb) = callback {
                         let (volume, muted) = self.audio_settings();
                         cb(volume, muted);
                     }
@@ -197,7 +208,8 @@ impl Player {
                         gst::ClockTime::ZERO,
                     );
                 }
-                if let Some(cb) = i.on_eos.borrow().as_ref() {
+                let callback = i.on_eos.borrow().clone();
+                if let Some(cb) = callback {
                     cb();
                 }
             }
@@ -208,23 +220,24 @@ impl Player {
                 let url = i.urls.borrow().get(next).cloned();
                 if let Some(url) = url {
                     i.url_idx.set(next);
+                    i.buffering.set(false);
                     let _ = i.playbin.set_state(gst::State::Null);
                     i.playbin.set_property("uri", &url);
                     self.apply_state();
-                } else if let Some(cb) = i.on_error.borrow().as_ref() {
-                    tlog!("player: error, no more URLs: {text}");
-                    cb(&text);
+                } else {
+                    let callback = i.on_error.borrow().clone();
+                    if let Some(cb) = callback {
+                        tlog!("player: error, no more URLs: {text}");
+                        cb(&text);
+                    }
                 }
             }
             MessageView::Buffering(b) => {
                 if i.live.get() || (!i.has_video && !i.audio_enabled.get()) {
                     return;
                 }
-                if b.percent() < 100 {
-                    let _ = i.playbin.set_state(gst::State::Paused);
-                } else {
-                    self.apply_state();
-                }
+                i.buffering.set(b.percent() < 100);
+                self.apply_state();
             }
             _ => {}
         }
@@ -235,7 +248,7 @@ impl Player {
         // disabled, demuxers can report not-linked; defer it until activation.
         let st = if !self.0.has_video && !self.0.audio_enabled.get() {
             gst::State::Null
-        } else if self.0.want_playing.get() {
+        } else if self.0.want_playing.get() && !self.0.buffering.get() {
             gst::State::Playing
         } else {
             gst::State::Paused
@@ -254,6 +267,7 @@ impl Player {
         self.kill_remux();
         i.live.set(false);
         i.started.set(false);
+        i.buffering.set(false);
         i.url_idx.set(0);
         if let Some(u) = urls.first() {
             i.playbin.set_property("uri", u);
@@ -281,8 +295,10 @@ impl Player {
         let _ = i.playbin.set_state(gst::State::Null);
         self.kill_remux();
         i.started.set(false);
+        i.buffering.set(false);
         i.url_idx.set(0);
         i.live.set(true);
+        i.urls.borrow_mut().clear();
         let h = headers();
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-fflags", "nobuffer"]);
@@ -352,7 +368,7 @@ impl Player {
     }
 
     pub fn on_audio_changed(&self, f: impl Fn(f64, bool) + 'static) {
-        *self.0.on_audio_changed.borrow_mut() = Some(Box::new(f));
+        *self.0.on_audio_changed.borrow_mut() = Some(Rc::new(f));
     }
 
     /// Keep video decoded/prerolled, but release the inactive audio device.
@@ -386,6 +402,9 @@ impl Player {
     }
 
     pub fn set_rate(&self, rate: f64) {
+        if !rate.is_finite() || rate <= 0.0 {
+            return;
+        }
         let Some(pos) = self.0.playbin.query_position::<gst::ClockTime>() else { return };
         let _ = self.0.playbin.seek(
             rate,
@@ -416,7 +435,11 @@ impl Player {
     }
 
     pub fn seek(&self, secs: f64) {
-        let t = gst::ClockTime::from_nseconds((secs.max(0.0) * 1e9) as u64);
+        if !secs.is_finite() {
+            return;
+        }
+        let nanos = ((secs.max(0.0) * 1e9) as u64).min(u64::MAX - 1);
+        let t = gst::ClockTime::from_nseconds(nanos);
         let _ = self
             .0
             .playbin
@@ -424,15 +447,15 @@ impl Player {
     }
 
     pub fn on_first_frame(&self, f: impl Fn() + 'static) {
-        *self.0.on_first_frame.borrow_mut() = Some(Box::new(f));
+        *self.0.on_first_frame.borrow_mut() = Some(Rc::new(f));
     }
 
     pub fn on_error(&self, f: impl Fn(&str) + 'static) {
-        *self.0.on_error.borrow_mut() = Some(Box::new(f));
+        *self.0.on_error.borrow_mut() = Some(Rc::new(f));
     }
 
     pub fn on_eos(&self, f: impl Fn() + 'static) {
-        *self.0.on_eos.borrow_mut() = Some(Box::new(f));
+        *self.0.on_eos.borrow_mut() = Some(Rc::new(f));
     }
 
     /// Stop and release pipeline resources. The player is unusable afterwards

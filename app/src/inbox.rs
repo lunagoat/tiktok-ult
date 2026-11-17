@@ -384,12 +384,14 @@ pub fn tab(ctx: &Rc<Ctx>) -> gtk::Widget {
     let r = rebuild.clone();
     holder.connect_map(move |_| r());
     let (r, h) = (rebuild.clone(), holder.downgrade());
-    ctx.bridge.subscribe(move |ev| {
+    ctx.bridge.subscribe_while(move |ev| {
+        let Some(holder) = h.upgrade() else { return false };
         if let Event::Login(_) = ev {
-            if h.upgrade().map(|h| h.is_mapped()).unwrap_or(false) {
+            if holder.is_mapped() {
                 r();
             }
         }
+        true
     });
     holder.upcast()
 }

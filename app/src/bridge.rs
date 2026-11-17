@@ -31,17 +31,23 @@ pub struct MediaHeaders {
 }
 
 type Reply = Result<(i64, String), String>;
+/// A request's reply channel and its timeout (removed once answered).
+type Pending = (oneshot::Sender<Reply>, glib::SourceId);
+/// Returns false to unsubscribe.
+type Listener = Rc<dyn Fn(&Event) -> bool>;
 
 struct Inner {
     stdin: RefCell<Option<ChildStdin>>,
     child: RefCell<Option<Child>>,
     next_id: Cell<u64>,
-    pending: RefCell<HashMap<u64, oneshot::Sender<Reply>>>,
+    pending: RefCell<HashMap<u64, Pending>>,
     ready: Cell<bool>,
     ready_waiters: RefCell<Vec<oneshot::Sender<()>>>,
     logged_in: Cell<Option<bool>>,
-    listeners: RefCell<Vec<Rc<dyn Fn(&Event)>>>,
+    listeners: RefCell<Vec<Listener>>,
     debug: bool,
+    /// The bridge process exited: fail requests instead of waiting.
+    dead: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -133,7 +139,8 @@ impl Bridge {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if std::env::var_os("TTU_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() })
+            // The bridge writes only errors to stderr: keep them (the log file).
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("cannot start {exe}: {e}"))?;
         let stdin = child.stdin.take();
@@ -161,17 +168,26 @@ impl Bridge {
             logged_in: Cell::new(None),
             listeners: RefCell::new(Vec::new()),
             debug: std::env::var_os("TTU_DEBUG").is_some(),
+            dead: Cell::new(false),
         });
+        tlog!("bridge: started {exe}");
         let weak = Rc::downgrade(&inner);
         glib::spawn_future_local(async move {
             while let Ok(line) = rx.recv().await {
                 let Some(inner) = weak.upgrade() else { break };
                 Bridge(inner).dispatch(&line);
             }
-            // Bridge died: fail everything outstanding.
+            // Bridge died: fail everything outstanding and anything later.
             if let Some(inner) = weak.upgrade() {
-                for (_, tx) in inner.pending.borrow_mut().drain() {
+                tlog!("bridge: process exited");
+                inner.dead.set(true);
+                let pending: Vec<_> = inner.pending.borrow_mut().drain().collect();
+                for (_, (tx, timeout)) in pending {
+                    timeout.remove();
                     let _ = tx.send(Err("bridge exited".into()));
+                }
+                for w in inner.ready_waiters.borrow_mut().drain(..) {
+                    let _ = w.send(());
                 }
             }
         });
@@ -187,8 +203,14 @@ impl Bridge {
 
     fn emit(&self, ev: Event) {
         let ls: Vec<_> = self.0.listeners.borrow().clone();
+        let mut dropped = Vec::new();
         for l in ls {
-            l(&ev);
+            if !l(&ev) {
+                dropped.push(l);
+            }
+        }
+        if !dropped.is_empty() {
+            self.0.listeners.borrow_mut().retain(|l| !dropped.iter().any(|d| Rc::ptr_eq(l, d)));
         }
     }
 
@@ -206,7 +228,9 @@ impl Bridge {
         match ty {
             "resp" | "cookies" => {
                 let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(tx) = self.0.pending.borrow_mut().remove(&id) {
+                let entry = self.0.pending.borrow_mut().remove(&id);
+                if let Some((tx, timeout)) = entry {
+                    timeout.remove();
                     let r = if ty == "cookies" {
                         Ok((200, line.to_string()))
                     } else if let Some(e) = v.get("error").and_then(Value::as_str) {
@@ -256,7 +280,17 @@ impl Bridge {
         }
     }
 
+    /// Listen for the app's lifetime.
     pub fn subscribe(&self, f: impl Fn(&Event) + 'static) {
+        self.subscribe_while(move |ev| {
+            f(ev);
+            true
+        });
+    }
+
+    /// Listen until `f` returns false (e.g. once its view is gone), so
+    /// short-lived views don't pile up listeners.
+    pub fn subscribe_while(&self, f: impl Fn(&Event) -> bool + 'static) {
         self.0.listeners.borrow_mut().push(Rc::new(f));
     }
 
@@ -265,7 +299,7 @@ impl Bridge {
     }
 
     pub async fn wait_ready(&self) {
-        if self.0.ready.get() {
+        if self.0.ready.get() || self.0.dead.get() {
             return;
         }
         let (tx, rx) = oneshot::channel();
@@ -275,20 +309,26 @@ impl Bridge {
 
     async fn request(&self, mut cmd: Value) -> Reply {
         self.wait_ready().await;
+        if self.0.dead.get() {
+            return Err("the TikTok bridge stopped; restart the app".into());
+        }
         let id = self.0.next_id.get();
         self.0.next_id.set(id + 1);
         cmd["id"] = json!(id);
         let (tx, rx) = oneshot::channel();
-        self.0.pending.borrow_mut().insert(id, tx);
-        self.send(cmd);
         let weak = Rc::downgrade(&self.0);
-        glib::timeout_add_local_once(Duration::from_secs(25), move || {
+        let what = cmd.get("cmd").and_then(Value::as_str).unwrap_or("?").to_string();
+        let timeout = glib::timeout_add_local_once(Duration::from_secs(25), move || {
             if let Some(inner) = weak.upgrade() {
-                if let Some(tx) = inner.pending.borrow_mut().remove(&id) {
+                let entry = inner.pending.borrow_mut().remove(&id);
+                if let Some((tx, _)) = entry {
+                    tlog!("bridge: {what} request timed out");
                     let _ = tx.send(Err("timed out".into()));
                 }
             }
         });
+        self.0.pending.borrow_mut().insert(id, (tx, timeout));
+        self.send(cmd);
         rx.await.unwrap_or_else(|_| Err("bridge gone".into()))
     }
 

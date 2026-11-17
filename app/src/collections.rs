@@ -313,8 +313,8 @@ fn new_collection(
             };
             match result {
                 Ok(()) => {
-                    if let Some(id) = created.borrow().as_ref() {
-                        added(id);
+                    if let Some(id) = created.borrow().clone() {
+                        added(&id);
                     }
                     if let Some(d) = d.upgrade() {
                         d.close();

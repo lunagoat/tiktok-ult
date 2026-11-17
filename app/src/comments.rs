@@ -115,8 +115,12 @@ impl Sheet {
                         }
                     }
                     s.loaded.set(true);
-                    s.has_more
-                        .set(page.has_more && !page.cursor.is_empty() && page.cursor != cursor);
+                    s.has_more.set(
+                        page.has_more
+                            && !page.comments.is_empty()
+                            && !page.cursor.is_empty()
+                            && page.cursor != cursor,
+                    );
                     *s.cursor.borrow_mut() = page.cursor;
                     for comment in page.comments {
                         s.insert(comment, None, false);
@@ -318,8 +322,12 @@ impl Sheet {
             match result {
                 Ok(page) => {
                     r.loaded.set(true);
-                    r.has_more
-                        .set(page.has_more && !page.cursor.is_empty() && page.cursor != cursor);
+                    r.has_more.set(
+                        page.has_more
+                            && !page.comments.is_empty()
+                            && !page.cursor.is_empty()
+                            && page.cursor != cursor,
+                    );
                     *r.cursor.borrow_mut() = page.cursor;
                     for comment in page.comments {
                         s.insert(comment, Some(&r), false);
@@ -359,7 +367,7 @@ impl Sheet {
         let wr = Rc::downgrade(row);
         glib::spawn_future_local(async move {
             let result = api_comments::like(&bridge, &item, &id, on).await;
-            if let (Some(s), Some(r)) = (weak.upgrade(), wr.upgrade()) {
+            if let (Some(s), Some(r)) = (weak.upgrade().filter(|s| !s.closed.get()), wr.upgrade()) {
                 r.liking.set(false);
                 r.like_button.set_sensitive(true);
                 if let Err(e) = result {
@@ -371,6 +379,9 @@ impl Sheet {
                     refresh_like(&r);
                     s.ctx.toast(&format!("Like failed: {e}"));
                 }
+            } else if let Some(r) = wr.upgrade() {
+                r.liking.set(false);
+                r.like_button.set_sensitive(true);
             }
         });
     }
@@ -400,6 +411,12 @@ impl Sheet {
         glib::spawn_future_local(async move {
             let result = api_comments::publish(&bridge, &item, &text, parent.as_deref()).await;
             let Some(s) = weak.upgrade() else { return };
+            if s.closed.get() {
+                if result.is_ok() {
+                    (s.on_count)(s.total.get().saturating_add(1));
+                }
+                return;
+            }
             s.posting.set(false);
             s.entry.set_sensitive(true);
             s.send.set_sensitive(true);
@@ -580,14 +597,14 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item, on_count: impl Fn(i64) + 'static) {
         }
     });
     let weak = Rc::downgrade(&sheet);
-    ctx.bridge.subscribe(move |event| {
-        if matches!(event, crate::bridge::Event::Login(true)) {
-            if let Some(s) = weak.upgrade().filter(|s| !s.closed.get()) {
-                if s.failed.get() {
-                    s.load();
-                }
-            }
+    ctx.bridge.subscribe_while(move |event| {
+        let Some(s) = weak.upgrade().filter(|s| !s.closed.get()) else {
+            return false;
+        };
+        if matches!(event, crate::bridge::Event::Login(true)) && s.failed.get() {
+            s.load();
         }
+        true
     });
     sheet.load();
     // The dialog owns the state until close; state only holds a weak dialog.
@@ -650,7 +667,8 @@ fn add_drag_pan(scroll: &gtk::ScrolledWindow) {
             g.set_state(gtk::EventSequenceState::Claimed);
         }
         let a = sw.vadjustment();
-        a.set_value((p.start.get() - dy).clamp(a.lower(), a.upper() - a.page_size()));
+        let max = (a.upper() - a.page_size()).max(a.lower());
+        a.set_value((p.start.get() - dy).clamp(a.lower(), max));
         let mut s = p.samples.borrow_mut();
         s.push((glib::monotonic_time(), dy));
         if s.len() > 6 {
@@ -679,7 +697,9 @@ fn add_drag_pan(scroll: &gtk::ScrolledWindow) {
         p.last_frame.set(0);
         let p2 = p.clone();
         let id = sw.add_tick_callback(move |w, clock| {
-            let sw = w.downcast_ref::<gtk::ScrolledWindow>().expect("scrolled window");
+            let Some(sw) = w.downcast_ref::<gtk::ScrolledWindow>() else {
+                return glib::ControlFlow::Break;
+            };
             let now = clock.frame_time();
             let last = p2.last_frame.replace(now);
             if last == 0 {
@@ -689,7 +709,7 @@ fn add_drag_pan(scroll: &gtk::ScrolledWindow) {
             let v = p2.velocity.get() * (-dt * 4.0).exp(); // friction
             p2.velocity.set(v);
             let a = sw.vadjustment();
-            let max = a.upper() - a.page_size();
+            let max = (a.upper() - a.page_size()).max(a.lower());
             let next = (a.value() + v * dt).clamp(a.lower(), max);
             a.set_value(next);
             if v.abs() < 20.0 || next <= a.lower() || next >= max {
@@ -701,6 +721,11 @@ fn add_drag_pan(scroll: &gtk::ScrolledWindow) {
         *p.tick.borrow_mut() = Some(id);
     });
     scroll.add_controller(drag);
+
+    let p_unrealize = pan.clone();
+    scroll.connect_unrealize(move |_| {
+        stop_coast(&p_unrealize);
+    });
 
     // A wheel/touchpad scroll stops the coast.
     let scroll_ctl = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);

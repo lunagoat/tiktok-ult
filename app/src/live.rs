@@ -1,5 +1,5 @@
 //! LIVE streams: a swipeable feed of live rooms, and single rooms opened
-//! from profiles. Video only; live chat and gifts are not implemented.
+//! from profiles, with live chat polling.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -274,7 +274,14 @@ impl LiveView {
         let cur = i.pager.current();
         let mapped = i.mapped.get();
         for (idx, p) in i.pages.borrow().iter() {
-            p.set_active(mapped && *idx == cur);
+            if !mapped || *idx != cur {
+                p.set_active(false);
+            }
+        }
+        if mapped {
+            if let Some(p) = i.pages.borrow().get(&cur) {
+                p.set_active(true);
+            }
         }
     }
 
@@ -364,6 +371,7 @@ impl LivePage {
         root.add_css_class("ttu-page");
         let player = Player::new(true);
         player.set_looping(false);
+        player.set_audio_enabled(false);
 
         let picture = gtk::Picture::new();
         picture.set_paintable(player.paintable().as_ref());
@@ -495,6 +503,22 @@ impl LivePage {
                 p.spinner.set_visible(false);
             }
         });
+        // App mute/volume (M key, mute button) reaches the stream too.
+        let w = Rc::downgrade(&page);
+        page.ctx.on_audio_change(move || {
+            let Some(p) = w.upgrade() else { return false };
+            if p.active.get() {
+                p.player.set_muted(p.ctx.muted.get());
+                p.player.set_volume(p.ctx.volume.get());
+            }
+            true
+        });
+        let w = Rc::downgrade(&page);
+        page.player.on_audio_changed(move |volume, muted| {
+            if let Some(p) = w.upgrade().filter(|p| p.active.get()) {
+                p.ctx.store_audio(volume, muted);
+            }
+        });
         // A failed or finished stream: try the next quality, then give up.
         let w = Rc::downgrade(&page);
         let failed = move || {
@@ -504,6 +528,7 @@ impl LivePage {
             }
             p.url_idx.set(p.url_idx.get() + 1);
             if !p.start() {
+                p.player.stop();
                 p.spinner.set_visible(false);
                 p.ended.set_visible(true);
             }
@@ -646,6 +671,7 @@ impl LivePage {
             self.start_chat();
         }
         if active {
+            self.player.set_audio_enabled(true);
             self.ended.set_visible(false);
             self.cover.set_visible(true);
             self.spinner.set_visible(true);
@@ -655,7 +681,10 @@ impl LivePage {
                 self.ended.set_visible(true);
             }
         } else {
+            let (volume, muted) = self.player.audio_settings();
+            self.ctx.store_audio(volume, muted);
             self.player.stop();
+            self.player.set_audio_enabled(false);
             self.spinner.set_visible(false);
             self.cover.set_visible(true);
         }

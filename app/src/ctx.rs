@@ -4,9 +4,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
+use gtk::glib;
 
 use crate::bridge::Bridge;
 use crate::feed::FeedView;
+
+thread_local! {
+    /// The login prompt currently on screen, so that repeated actions while
+    /// logged out do not stack identical dialogs.
+    static LOGIN_PROMPT: RefCell<Option<glib::WeakRef<adw::AlertDialog>>> = const { RefCell::new(None) };
+}
 
 pub struct Ctx {
     pub bridge: Bridge,
@@ -21,6 +28,8 @@ pub struct Ctx {
     /// A non-feed pager on screen (LIVE) that should get next/previous keys.
     pub active_pager: RefCell<Option<crate::pager::Pager>>,
     pub self_ref: RefCell<Weak<Ctx>>,
+    /// Other players to re-apply mute/volume to (LIVE); false = drop hook.
+    pub audio_hooks: RefCell<Vec<Box<dyn Fn() -> bool>>>,
 }
 
 impl Ctx {
@@ -56,6 +65,24 @@ impl Ctx {
         }
     }
 
+    /// Call `f` whenever the app's mute/volume changes, until it returns false.
+    pub fn on_audio_change(&self, f: impl Fn() -> bool + 'static) {
+        self.audio_hooks.borrow_mut().push(Box::new(f));
+    }
+
+    /// Re-apply mute/volume to whatever is playing (feed and LIVE).
+    pub fn apply_audio(&self) {
+        if let Some(f) = self.active_feed.borrow().clone() {
+            f.apply_audio();
+        }
+        // Hooks may register new hooks: run them outside the borrow.
+        let mut hooks = std::mem::take(&mut *self.audio_hooks.borrow_mut());
+        hooks.retain(|h| h());
+        let mut cell = self.audio_hooks.borrow_mut();
+        hooks.append(&mut cell);
+        *cell = hooks;
+    }
+
     pub fn rc(&self) -> Rc<Ctx> {
         self.self_ref.borrow().upgrade().expect("ctx alive")
     }
@@ -75,6 +102,11 @@ impl Ctx {
         if self.logged_in() {
             return true;
         }
+        let already_open =
+            LOGIN_PROMPT.with(|p| p.borrow().as_ref().and_then(|w| w.upgrade()).is_some());
+        if already_open {
+            return false;
+        }
         let d = adw::AlertDialog::new(
             Some("Log in to TikTok"),
             Some("This needs your TikTok account. A browser window will open on TikTok's own login page; it closes by itself once you are signed in."),
@@ -83,8 +115,10 @@ impl Ctx {
         d.set_response_appearance("login", adw::ResponseAppearance::Suggested);
         d.set_default_response(Some("login"));
         d.set_close_response("cancel");
+        LOGIN_PROMPT.with(|p| *p.borrow_mut() = Some(d.downgrade()));
         let ctx = self.rc();
         d.connect_response(None, move |_, r| {
+            LOGIN_PROMPT.with(|p| *p.borrow_mut() = None);
             if r == "login" {
                 ctx.start_login();
             }

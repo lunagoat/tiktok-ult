@@ -42,33 +42,67 @@ fn path(name: &str) -> &'static str {
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<(String, String), gdk::Texture>> = RefCell::new(HashMap::new());
+    /// Rendered icons, keyed by (name, colour, raster size). The raster size is
+    /// not the widget size: `image` asks for twice the logical size so icons
+    /// stay sharp on HiDPI screens.
+    static CACHE: RefCell<HashMap<(String, String, i32), gdk::Texture>> = RefCell::new(HashMap::new());
 }
 
-/// Texture for icon `name` filled with CSS colour `color` (e.g. "#fff").
-pub fn texture(name: &str, color: &str) -> gdk::Texture {
-    let key = (name.to_string(), color.to_string());
+/// Resolution to rasterise an icon shown at `size` logical pixels: twice the
+/// size (for 2x displays), within sane bounds.
+fn raster_size(size: i32) -> i32 {
+    (size.max(8) * 2).clamp(32, 192)
+}
+
+fn blank() -> gdk::Texture {
+    gdk::MemoryTexture::new(
+        1,
+        1,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(vec![0u8; 4]),
+        4,
+    )
+    .upcast()
+}
+
+fn render(name: &str, color: &str, px: i32) -> gdk::Texture {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="0 0 24 24"><path fill="{color}" d="{}"/></svg>"#,
+        path(name)
+    );
+    gdk::Texture::from_bytes(&glib::Bytes::from_owned(svg.into_bytes())).unwrap_or_else(|e| {
+        // A bad colour string or a broken SVG must not take the app down.
+        eprintln!("Could not render icon {name:?}: {e}");
+        blank()
+    })
+}
+
+fn texture_at(name: &str, color: &str, size: i32) -> gdk::Texture {
+    let px = raster_size(size);
+    let key = (name.to_string(), color.to_string(), px);
     if let Some(t) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return t;
     }
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24"><path fill="{color}" d="{}"/></svg>"#,
-        path(name)
-    );
-    let tex = gdk::Texture::from_bytes(&glib::Bytes::from_owned(svg.into_bytes())).expect("icon svg");
+    let tex = render(name, color, px);
     CACHE.with(|c| c.borrow_mut().insert(key, tex.clone()));
     tex
 }
 
+/// Texture for icon `name` filled with CSS colour `color` (e.g. "#fff").
+pub fn texture(name: &str, color: &str) -> gdk::Texture {
+    texture_at(name, color, 48)
+}
+
 /// An image widget showing icon `name` at `size` px.
 pub fn image(name: &str, color: &str, size: i32) -> gtk::Image {
-    let img = gtk::Image::from_paintable(Some(&texture(name, color)));
+    let img = gtk::Image::from_paintable(Some(&texture_at(name, color, size)));
     img.set_pixel_size(size);
     img
 }
 
 pub fn set(img: &gtk::Image, name: &str, color: &str) {
-    img.set_paintable(Some(&texture(name, color)));
+    let size = if img.pixel_size() > 0 { img.pixel_size() } else { 24 };
+    img.set_paintable(Some(&texture_at(name, color, size)));
 }
 
 /// A flat, round icon button.

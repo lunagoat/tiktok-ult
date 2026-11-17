@@ -372,28 +372,37 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
         let a_state = author_state.clone();
         let uid = uid.clone();
         let cursor = Rc::new(RefCell::new(String::from("0")));
+        let exhausted = Rc::new(Cell::new(false));
         move || -> crate::feed::Loader {
-            let (b, a_state, uid, cursor) = (b.clone(), a_state.clone(), uid.clone(), cursor.clone());
+            let (b, a_state, uid, cursor, exhausted) =
+                (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
             Rc::new(move || {
-                let (b, a_state, uid, cursor) = (b.clone(), a_state.clone(), uid.clone(), cursor.clone());
+                let (b, a_state, uid, cursor, exhausted) =
+                    (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
                 Box::pin(async move {
-                    let mut sec = a_state.borrow().sec_uid.clone();
-                    if sec.is_empty() {
-                        if let Ok((fresh, _)) = crate::api_profile::profile_header(&b, &uid).await {
-                            sec = fresh.sec_uid.clone();
-                            *a_state.borrow_mut() = fresh;
-                        }
-                    }
-                    if sec.is_empty() {
+                    if exhausted.get() {
                         return Ok(Vec::new());
                     }
+                    let mut sec = a_state.borrow().sec_uid.clone();
+                    if sec.is_empty() {
+                        let (fresh, _) = crate::api_profile::profile_header(&b, &uid)
+                            .await
+                            .map_err(|e| format!("Could not load profile videos: {e}"))?;
+                        sec = fresh.sec_uid.clone();
+                        *a_state.borrow_mut() = fresh;
+                    }
+                    if sec.is_empty() {
+                        return Err("Profile has no secUid".into());
+                    }
                     let c = cursor.borrow().clone();
-                    let (items, next, more) = match crate::api_profile::user_videos(&b, &sec, &c).await {
-                        Ok(res) => res,
-                        Err(_) => (Vec::new(), String::new(), false),
-                    };
-                    *cursor.borrow_mut() = if next.is_empty() { c } else { next };
-                    Ok(if more || !items.is_empty() { items } else { Vec::new() })
+                    let (items, next, more) = crate::api_profile::user_videos(&b, &sec, &c)
+                        .await
+                        .map_err(|e| format!("Could not load profile videos: {e}"))?;
+                    exhausted.set(!more || next.is_empty() || next == c);
+                    if !next.is_empty() && next != c {
+                        *cursor.borrow_mut() = next;
+                    }
+                    Ok(items)
                 })
             })
         }
@@ -404,28 +413,37 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
         let a_state = author_state.clone();
         let uid = uid.clone();
         let cursor = Rc::new(RefCell::new(String::from("0")));
+        let exhausted = Rc::new(Cell::new(false));
         move || -> crate::feed::Loader {
-            let (b, a_state, uid, cursor) = (b.clone(), a_state.clone(), uid.clone(), cursor.clone());
+            let (b, a_state, uid, cursor, exhausted) =
+                (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
             Rc::new(move || {
-                let (b, a_state, uid, cursor) = (b.clone(), a_state.clone(), uid.clone(), cursor.clone());
+                let (b, a_state, uid, cursor, exhausted) =
+                    (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
                 Box::pin(async move {
-                    let mut sec = a_state.borrow().sec_uid.clone();
-                    if sec.is_empty() {
-                        if let Ok((fresh, _)) = crate::api_profile::profile_header(&b, &uid).await {
-                            sec = fresh.sec_uid.clone();
-                            *a_state.borrow_mut() = fresh;
-                        }
-                    }
-                    if sec.is_empty() {
+                    if exhausted.get() {
                         return Ok(Vec::new());
                     }
+                    let mut sec = a_state.borrow().sec_uid.clone();
+                    if sec.is_empty() {
+                        let (fresh, _) = crate::api_profile::profile_header(&b, &uid)
+                            .await
+                            .map_err(|e| format!("Could not load liked videos: {e}"))?;
+                        sec = fresh.sec_uid.clone();
+                        *a_state.borrow_mut() = fresh;
+                    }
+                    if sec.is_empty() {
+                        return Err("Profile has no secUid".into());
+                    }
                     let c = cursor.borrow().clone();
-                    let (items, next, more) = match crate::api_profile::user_liked(&b, &sec, &c).await {
-                        Ok(res) => res,
-                        Err(_) => (Vec::new(), String::new(), false),
-                    };
-                    *cursor.borrow_mut() = if next.is_empty() { c } else { next };
-                    Ok(if more || !items.is_empty() { items } else { Vec::new() })
+                    let (items, next, more) = crate::api_profile::user_liked(&b, &sec, &c)
+                        .await
+                        .map_err(|e| format!("Could not load liked videos: {e}"))?;
+                    exhausted.set(!more || next.is_empty() || next == c);
+                    if !next.is_empty() && next != c {
+                        *cursor.borrow_mut() = next;
+                    }
+                    Ok(items)
                 })
             })
         }
@@ -436,28 +454,37 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
         let a_state = author_state.clone();
         let uid = uid.clone();
         let cursor = Rc::new(RefCell::new(String::from("0")));
+        let exhausted = Rc::new(Cell::new(false));
         move || -> crate::feed::Loader {
-            let (b, a_state, uid, cursor) = (b.clone(), a_state.clone(), uid.clone(), cursor.clone());
+            let (b, a_state, uid, cursor, exhausted) =
+                (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
             Rc::new(move || {
-                let (b, a_state, uid, cursor) = (b.clone(), a_state.clone(), uid.clone(), cursor.clone());
+                let (b, a_state, uid, cursor, exhausted) =
+                    (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
                 Box::pin(async move {
-                    let mut sec = a_state.borrow().sec_uid.clone();
-                    if sec.is_empty() {
-                        if let Ok((fresh, _)) = crate::api_profile::profile_header(&b, &uid).await {
-                            sec = fresh.sec_uid.clone();
-                            *a_state.borrow_mut() = fresh;
-                        }
-                    }
-                    if sec.is_empty() {
+                    if exhausted.get() {
                         return Ok(Vec::new());
                     }
+                    let mut sec = a_state.borrow().sec_uid.clone();
+                    if sec.is_empty() {
+                        let (fresh, _) = crate::api_profile::profile_header(&b, &uid)
+                            .await
+                            .map_err(|e| format!("Could not load favourite videos: {e}"))?;
+                        sec = fresh.sec_uid.clone();
+                        *a_state.borrow_mut() = fresh;
+                    }
+                    if sec.is_empty() {
+                        return Err("Profile has no secUid".into());
+                    }
                     let c = cursor.borrow().clone();
-                    let (items, next, more) = match crate::api_profile::user_favourites(&b, &sec, &c).await {
-                        Ok(res) => res,
-                        Err(_) => (Vec::new(), String::new(), false),
-                    };
-                    *cursor.borrow_mut() = if next.is_empty() { c } else { next };
-                    Ok(if more || !items.is_empty() { items } else { Vec::new() })
+                    let (items, next, more) = crate::api_profile::user_favourites(&b, &sec, &c)
+                        .await
+                        .map_err(|e| format!("Could not load favourite videos: {e}"))?;
+                    exhausted.set(!more || next.is_empty() || next == c);
+                    if !next.is_empty() && next != c {
+                        *cursor.borrow_mut() = next;
+                    }
+                    Ok(items)
                 })
             })
         }

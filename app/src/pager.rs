@@ -4,6 +4,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
+
+type PageFactory = Rc<dyn Fn(i32) -> gtk::Widget>;
+type PageCallback = Rc<dyn Fn(i32)>;
+type ResizeCallback = Rc<dyn Fn(i32, i32)>;
 
 use adw::prelude::*;
 use gtk::glib;
@@ -21,10 +26,10 @@ mod imp {
         pub offset: Cell<f64>,
         pub anim: RefCell<Option<adw::TimedAnimation>>,
         pub animating: Cell<bool>,
-        pub factory: RefCell<Option<Box<dyn Fn(i32) -> gtk::Widget>>>,
-        pub on_change: RefCell<Option<Box<dyn Fn(i32)>>>,
-        pub on_remove: RefCell<Option<Box<dyn Fn(i32)>>>,
-        pub on_resize: RefCell<Option<Box<dyn Fn(i32, i32)>>>,
+        pub factory: RefCell<Option<PageFactory>>,
+        pub on_change: RefCell<Option<PageCallback>>,
+        pub on_remove: RefCell<Option<PageCallback>>,
+        pub on_resize: RefCell<Option<ResizeCallback>>,
         pub last_size: Cell<(i32, i32)>,
         pub wheel_acc: Cell<f64>,
         pub wheel_lock: Cell<bool>,
@@ -50,8 +55,12 @@ mod imp {
         }
 
         fn dispose(&self) {
-            *self.anim.borrow_mut() = None;
-            for (_, w) in std::mem::take(&mut *self.pages.borrow_mut()) {
+            let animation = self.anim.borrow_mut().take();
+            if let Some(animation) = animation {
+                animation.pause();
+            }
+            let pages = std::mem::take(&mut *self.pages.borrow_mut());
+            for (_, w) in pages {
                 w.unparent();
             }
         }
@@ -75,7 +84,8 @@ mod imp {
                 w.allocate(width, height, -1, Some(t));
             }
             if self.last_size.replace((width, height)) != (width, height) {
-                if let Some(cb) = self.on_resize.borrow().as_ref() {
+                let callback = self.on_resize.borrow().clone();
+                if let Some(cb) = callback {
                     cb(width, height);
                 }
             }
@@ -100,21 +110,21 @@ impl Pager {
     }
 
     pub fn set_factory(&self, f: impl Fn(i32) -> gtk::Widget + 'static) {
-        *self.imp().factory.borrow_mut() = Some(Box::new(f));
+        *self.imp().factory.borrow_mut() = Some(Rc::new(f));
     }
 
     /// Called after the current page changed (also for the initial page).
     pub fn connect_changed(&self, f: impl Fn(i32) + 'static) {
-        *self.imp().on_change.borrow_mut() = Some(Box::new(f));
+        *self.imp().on_change.borrow_mut() = Some(Rc::new(f));
     }
 
     /// Called when a page widget is dropped because it scrolled out of range.
     pub fn connect_removed(&self, f: impl Fn(i32) + 'static) {
-        *self.imp().on_remove.borrow_mut() = Some(Box::new(f));
+        *self.imp().on_remove.borrow_mut() = Some(Rc::new(f));
     }
 
     pub fn connect_resized(&self, f: impl Fn(i32, i32) + 'static) {
-        *self.imp().on_resize.borrow_mut() = Some(Box::new(f));
+        *self.imp().on_resize.borrow_mut() = Some(Rc::new(f));
     }
 
     pub fn current(&self) -> i32 {
@@ -132,10 +142,18 @@ impl Pager {
     /// Set the number of pages. Existing pages are kept.
     pub fn set_count(&self, count: i32) {
         let imp = self.imp();
-        let was_empty = imp.count.get() == 0;
+        let old_count = imp.count.get();
+        let was_empty = old_count == 0;
+        let count = count.max(0);
+        let old_current = imp.current.get();
         imp.count.set(count);
+        imp.current.set(old_current.clamp(0, (count - 1).max(0)));
+        if count < old_count {
+            self.cancel_anim();
+            imp.offset.set(0.0);
+        }
         self.sync_pages();
-        if was_empty && count > 0 {
+        if (was_empty && count > 0) || old_current != imp.current.get() {
             self.notify_changed();
         }
     }
@@ -143,7 +161,11 @@ impl Pager {
     /// Drop every page and start over at `index`.
     pub fn reset(&self, count: i32, index: i32) {
         let imp = self.imp();
+        let count = count.max(0);
         self.cancel_anim();
+        imp.wheel_acc.set(0.0);
+        imp.wheel_lock.set(false);
+        imp.drag_claimed.set(false);
         let old: Vec<i32> = imp.pages.borrow().keys().copied().collect();
         for i in old {
             self.remove_page(i);
@@ -159,7 +181,8 @@ impl Pager {
 
     fn notify_changed(&self) {
         let cur = self.current();
-        if let Some(cb) = self.imp().on_change.borrow().as_ref() {
+        let callback = self.imp().on_change.borrow().clone();
+        if let Some(cb) = callback {
             cb(cur);
         }
     }
@@ -167,7 +190,8 @@ impl Pager {
     fn remove_page(&self, i: i32) {
         let w = self.imp().pages.borrow_mut().remove(&i);
         if let Some(w) = w {
-            if let Some(cb) = self.imp().on_remove.borrow().as_ref() {
+            let callback = self.imp().on_remove.borrow().clone();
+            if let Some(cb) = callback {
                 cb(i);
             }
             w.unparent();
@@ -192,7 +216,8 @@ impl Pager {
             if imp.pages.borrow().contains_key(&i) {
                 continue;
             }
-            let w = imp.factory.borrow().as_ref().map(|f| f(i));
+            let factory = imp.factory.borrow().clone();
+            let w = factory.map(|f| f(i));
             if let Some(w) = w {
                 w.set_parent(self);
                 imp.pages.borrow_mut().insert(i, w);
@@ -203,7 +228,8 @@ impl Pager {
 
     fn cancel_anim(&self) {
         let imp = self.imp();
-        if let Some(a) = imp.anim.borrow_mut().take() {
+        let animation = imp.anim.borrow_mut().take();
+        if let Some(a) = animation {
             a.pause();
         }
         imp.animating.set(false);
@@ -243,8 +269,8 @@ impl Pager {
             }
         });
         imp.animating.set(true);
+        *imp.anim.borrow_mut() = Some(anim.clone());
         anim.play();
-        *imp.anim.borrow_mut() = Some(anim);
     }
 
     fn finish(&self, dir: i32) {

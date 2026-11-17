@@ -119,6 +119,7 @@ impl VideoGrid {
         i.generation.set(i.generation.get().wrapping_add(1));
         i.exhausted.set(false);
         i.loading.set(false);
+        i.spinner.set_visible(false);
         i.status.set_visible(false);
     }
 

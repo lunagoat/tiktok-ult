@@ -23,6 +23,34 @@ pub struct Recipient {
     pub conversation_index: Option<i64>,
 }
 
+impl Recipient {
+    pub fn matches(&self, other: &Recipient) -> bool {
+        if self.id == other.id {
+            return true;
+        }
+        if let (Some(u1), Some(u2)) = (&self.username, &other.username) {
+            return u1.eq_ignore_ascii_case(u2);
+        }
+        if self.name.eq_ignore_ascii_case(&other.name) {
+            return true;
+        }
+        if let Some(ref u) = self.username {
+            if u.eq_ignore_ascii_case(&other.name) {
+                return true;
+            }
+        }
+        if let Some(ref u) = other.username {
+            if u.eq_ignore_ascii_case(&self.name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+type RefreshFn = Rc<dyn Fn()>;
+type RefreshSlot = Rc<RefCell<Option<RefreshFn>>>;
+
 fn install_css() {
     thread_local! {
         static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -393,19 +421,34 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
         }
     }
 
+    // Track whether the share dialog has closed
+    let closed = Rc::new(std::cell::Cell::new(false));
+
+    let update_send_state: Rc<dyn Fn()> = {
+        let action_box = action_box.clone();
+        let send_btn = send_btn.clone();
+        let selected_recipients = selected_recipients.clone();
+        Rc::new(move || {
+            let count = selected_recipients.borrow().len();
+            action_box.set_visible(count > 0);
+            send_btn.set_sensitive(count > 0);
+            let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
+            send_btn.set_label(&label);
+        })
+    };
+
     // Function to re-render the strip
-    let refresh_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let refresh_strip: Rc<dyn Fn()> = {
         let strip_box = strip_box.clone();
         let known_recipients = known_recipients.clone();
         let selected_ids = selected_ids.clone();
         let search_entry = search_entry.clone();
-        let action_box = action_box.clone();
-        let send_btn = send_btn.clone();
         let selected_recipients = selected_recipients.clone();
+        let update_send_state = update_send_state.clone();
         let is_logged_in = ctx.logged_in();
         let ctx = ctx.clone();
-        let slot = refresh_slot.clone();
+        let slot = Rc::downgrade(&refresh_slot);
 
         Rc::new(move || {
             while let Some(c) = strip_box.first_child() {
@@ -438,35 +481,33 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                 strip_box.append(&loading);
             } else {
                 for r in &recipients {
-                    let is_sel = selected_ids.borrow().contains(&r.id);
+                    let is_sel = selected_ids.borrow().contains(&r.id)
+                        || selected_recipients.borrow().iter().any(|x| x.matches(r));
                     let r_clone = r.clone();
                     let selected_ids2 = selected_ids.clone();
                     let selected_recipients2 = selected_recipients.clone();
-                    let action_box2 = action_box.clone();
-                    let send_btn2 = send_btn.clone();
+                    let update_send2 = update_send_state.clone();
                     let slot2 = slot.clone();
 
                     let chip = recipient_chip(r, is_sel, move || {
-                        // Borrows end before the strip is rebuilt below
-                        // (the rebuild reads both sets).
-                        let count = {
+                        {
                             let mut ids = selected_ids2.borrow_mut();
                             let mut sels = selected_recipients2.borrow_mut();
-                            if ids.contains(&r_clone.id) {
+                            if let Some(pos) = sels.iter().position(|x| x.matches(&r_clone)) {
+                                let old = sels.remove(pos);
+                                ids.remove(&old.id);
                                 ids.remove(&r_clone.id);
-                                sels.retain(|x| x.id != r_clone.id);
                             } else {
                                 ids.insert(r_clone.id.clone());
                                 sels.push(r_clone.clone());
                             }
-                            sels.len()
-                        };
-                        action_box2.set_visible(count > 0);
-                        send_btn2.set_sensitive(count > 0);
-                        let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
-                        send_btn2.set_label(&label);
-                        if let Some(ref refresh) = *slot2.borrow() {
-                            refresh();
+                        }
+                        update_send2();
+                        if let Some(slot) = slot2.upgrade() {
+                            let refresh = slot.borrow().clone();
+                            if let Some(refresh) = refresh {
+                                refresh();
+                            }
                         }
                     });
                     strip_box.append(&chip);
@@ -487,13 +528,25 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     // TikTok's own "Share to" friends first: these are the people a video
     // card can be sent to.
     if ctx.logged_in() {
-        let (c, known, refresh, url) = (ctx.clone(), known_recipients.clone(), refresh_strip.clone(), item.share_url());
+        let (c, known, refresh, url, closed, s_ids, s_recips, update_send) = (
+            ctx.clone(),
+            known_recipients.clone(),
+            refresh_strip.clone(),
+            item.share_url(),
+            closed.clone(),
+            selected_ids.clone(),
+            selected_recipients.clone(),
+            update_send_state.clone(),
+        );
         glib::spawn_future_local(async move {
             match crate::share_card::friends(&c, &url).await {
                 Ok(friends) if !friends.is_empty() => {
+                    if closed.get() {
+                        return;
+                    }
                     {
                         let mut list = known.borrow_mut();
-                        let fresh: Vec<Recipient> = friends
+                        let mut fresh: Vec<Recipient> = friends
                             .into_iter()
                             .map(|f| Recipient {
                                 id: format!("user:{}", f.unique_id),
@@ -503,12 +556,36 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                                 conversation_index: None,
                             })
                             .collect();
-                        // Drop entries the share list now covers by name.
-                        list.retain(|r| !fresh.iter().any(|f| f.id == r.id || f.name == r.name));
+
+                        // Preserve conversation_index and update selected_ids and selected_recipients
+                        {
+                            let mut ids = s_ids.borrow_mut();
+                            let mut sels = s_recips.borrow_mut();
+                            for f in &mut fresh {
+                                if let Some(old_k) = list.iter().find(|x| x.matches(f)) {
+                                    if f.conversation_index.is_none() {
+                                        f.conversation_index = old_k.conversation_index;
+                                    }
+                                }
+                                if let Some(pos) = sels.iter().position(|x| x.matches(f)) {
+                                    let old = &sels[pos];
+                                    if f.conversation_index.is_none() {
+                                        f.conversation_index = old.conversation_index;
+                                    }
+                                    ids.remove(&old.id);
+                                    ids.insert(f.id.clone());
+                                    sels[pos] = f.clone();
+                                }
+                            }
+                        }
+
+                        // Drop entries the share list now covers by match
+                        list.retain(|r| !fresh.iter().any(|f| f.matches(r)));
                         let rest = std::mem::take(&mut *list);
                         *list = fresh;
                         list.extend(rest);
                     }
+                    update_send();
                     refresh();
                 }
                 Ok(_) => {}
@@ -519,15 +596,37 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
 
     // Background fetch if recent list is empty and user is logged in
     if ctx.logged_in() {
-        let (c, known, refresh) = (ctx.clone(), known_recipients.clone(), refresh_strip.clone());
+        let (c, known, refresh, closed, s_recips) = (
+            ctx.clone(),
+            known_recipients.clone(),
+            refresh_strip.clone(),
+            closed.clone(),
+            selected_recipients.clone(),
+        );
         glib::spawn_future_local(async move {
             let mut changed = false;
             if let Ok(convs) = crate::dm::fetch_conversations(&c).await {
+                if closed.get() {
+                    return;
+                }
                 if !convs.is_empty() {
                     let mut list = known.borrow_mut();
+                    let mut sels = s_recips.borrow_mut();
                     for cv in convs {
                         let id = format!("dm:{}", cv.index);
-                        if !list.iter().any(|x| x.id == id || x.name == cv.name) {
+                        if let Some(r) = list.iter_mut().find(|x| {
+                            x.name.eq_ignore_ascii_case(&cv.name)
+                                || x.username.as_deref().map(|u| u.eq_ignore_ascii_case(&cv.name)).unwrap_or(false)
+                        }) {
+                            if r.conversation_index.is_none() {
+                                r.conversation_index = Some(cv.index);
+                            }
+                            if let Some(sel) = sels.iter_mut().find(|x| x.matches(r)) {
+                                if sel.conversation_index.is_none() {
+                                    sel.conversation_index = Some(cv.index);
+                                }
+                            }
+                        } else if !list.iter().any(|x| x.id == id) {
                             list.push(Recipient {
                                 id,
                                 name: cv.name,
@@ -540,7 +639,7 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                     }
                 }
             }
-            if changed {
+            if changed && !closed.get() {
                 refresh();
             }
         });
@@ -552,8 +651,7 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
         let selected_ids = selected_ids.clone();
         let selected_recipients = selected_recipients.clone();
         let known_recipients = known_recipients.clone();
-        let action_box = action_box.clone();
-        let send_btn = send_btn.clone();
+        let update_send_state = update_send_state.clone();
         let refresh_strip = refresh_strip.clone();
 
         Rc::new(move |r: Recipient| {
@@ -584,48 +682,47 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
 
             let check = icons::image("check", "#fe2c55", 20);
             check.set_valign(gtk::Align::Center);
-            let is_sel = selected_ids.borrow().contains(&r.id);
+            let is_sel = selected_recipients.borrow().iter().any(|x| x.matches(&r));
             check.set_visible(is_sel);
             row.append(&check);
 
             let lr = gtk::ListBoxRow::new();
             lr.set_child(Some(&row));
 
-            let (r_clone, s_ids, s_recips, k_recips, a_box, s_btn, ref_strip) = (
+            let (r_clone, s_ids, s_recips, k_recips, update_send, ref_strip) = (
                 r.clone(),
                 selected_ids.clone(),
                 selected_recipients.clone(),
                 known_recipients.clone(),
-                action_box.clone(),
-                send_btn.clone(),
+                update_send_state.clone(),
                 refresh_strip.clone(),
             );
 
             let click = gtk::GestureClick::new();
             click.connect_released(move |_, _, _, _| {
-                // Borrows end before ref_strip(), which reads these sets.
-                let count = {
+                {
                     let mut ids = s_ids.borrow_mut();
                     let mut sels = s_recips.borrow_mut();
-                    if ids.contains(&r_clone.id) {
+                    if let Some(pos) = sels.iter().position(|x| x.matches(&r_clone)) {
+                        let old = sels.remove(pos);
+                        ids.remove(&old.id);
                         ids.remove(&r_clone.id);
-                        sels.retain(|x| x.id != r_clone.id);
                         check.set_visible(false);
                     } else {
                         ids.insert(r_clone.id.clone());
                         sels.push(r_clone.clone());
                         check.set_visible(true);
                         let mut known = k_recips.borrow_mut();
-                        if !known.iter().any(|x| x.id == r_clone.id) {
+                        if let Some(k) = known.iter_mut().find(|x| x.matches(&r_clone)) {
+                            if k.username.is_none() && r_clone.username.is_some() {
+                                k.username = r_clone.username.clone();
+                            }
+                        } else {
                             known.push(r_clone.clone());
                         }
                     }
-                    sels.len()
-                };
-                a_box.set_visible(count > 0);
-                s_btn.set_sensitive(count > 0);
-                let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
-                s_btn.set_label(&label);
+                }
+                update_send();
                 ref_strip();
             });
             lr.add_controller(click);
@@ -643,8 +740,12 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
         let add_search_row = add_search_row.clone();
         let ctx = ctx.clone();
         let search_token = search_token.clone();
+        let closed = closed.clone();
 
         search_entry.connect_search_changed(move |entry| {
+            if closed.get() {
+                return;
+            }
             let q = entry.text().trim().to_string();
             let token = search_token.get() + 1;
             search_token.set(token);
@@ -662,32 +763,48 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
             let q_lower = q.to_lowercase();
 
             // 1. Show immediate matches from known contacts
-            let mut seen_ids = HashSet::new();
+            let mut seen_keys = HashSet::new();
             for r in known_recipients.borrow().iter() {
                 let match_name = r.name.to_lowercase().contains(&q_lower);
                 let match_user = r.username.as_deref().unwrap_or("").to_lowercase().contains(&q_lower);
                 if match_name || match_user {
-                    seen_ids.insert(r.id.clone());
+                    seen_keys.insert(r.id.to_lowercase());
+                    seen_keys.insert(r.name.to_lowercase());
+                    if let Some(ref u) = r.username {
+                        seen_keys.insert(u.to_lowercase());
+                        seen_keys.insert(format!("user:{}", u.to_lowercase()));
+                    }
                     add_search_row(r.clone());
                 }
             }
 
             // 2. If >= 2 characters, search TikTok users via API
             if q.len() >= 2 {
-                let (c, q, search_token, add_search_row) =
-                    (ctx.clone(), q.clone(), search_token.clone(), add_search_row.clone());
+                let (c, q, search_token, add_search_row, closed) =
+                    (ctx.clone(), q.clone(), search_token.clone(), add_search_row.clone(), closed.clone());
                 glib::spawn_future_local(async move {
                     glib::timeout_future(Duration::from_millis(250)).await;
-                    if search_token.get() != token {
+                    if closed.get() || search_token.get() != token {
                         return;
                     }
                     if let Ok(page) = crate::api_search::users(&c.bridge, &q, "0", "").await {
-                        if search_token.get() != token {
+                        if closed.get() || search_token.get() != token {
                             return;
                         }
                         for (author, _) in page.users {
                             let id = format!("user:{}", author.unique_id);
-                            if seen_ids.insert(id.clone()) {
+                            let id_key = id.to_lowercase();
+                            let user_key = author.unique_id.to_lowercase();
+                            let name_key = author.nickname.to_lowercase();
+                            if !seen_keys.contains(&id_key)
+                                && !seen_keys.contains(&user_key)
+                                && (name_key.is_empty() || !seen_keys.contains(&name_key))
+                            {
+                                seen_keys.insert(id_key);
+                                seen_keys.insert(user_key);
+                                if !name_key.is_empty() {
+                                    seen_keys.insert(name_key);
+                                }
                                 add_search_row(Recipient {
                                     id,
                                     name: if author.nickname.is_empty() { author.unique_id.clone() } else { author.nickname },
@@ -711,6 +828,7 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
         let note_entry = note_entry.clone();
         let send_btn = send_btn.clone();
         let item = item.clone();
+        let closed = closed.clone();
 
         Rc::new(move || {
             let targets = selected_recipients.borrow().clone();
@@ -727,7 +845,7 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
             send_btn.set_label("Sending…");
             note_entry.set_sensitive(false);
 
-            let (c, d, it) = (ctx.clone(), dialog.clone(), item.clone());
+            let (c, d, it, closed) = (ctx.clone(), dialog.clone(), item.clone(), closed.clone());
             let (send_btn_c, note_entry_c) = (send_btn.clone(), note_entry.clone());
             glib::spawn_future_local(async move {
                 let mut errors = Vec::new();
@@ -779,7 +897,9 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
 
                 if errors.is_empty() {
                     if sent_count == 1 {
-                        c.toast(&format!("Sent to {}", targets[0].name));
+                        if let Some(target) = targets.first() {
+                            c.toast(&format!("Sent to {}", target.name));
+                        }
                     } else {
                         c.toast(&format!("Sent to {sent_count} friends"));
                     }
@@ -789,11 +909,13 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                     d.close();
                 } else {
                     c.toast(&format!("Couldn't send: {}", errors.join("; ")));
-                    send_btn_c.set_sensitive(true);
-                    let count = targets.len();
-                    let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
-                    send_btn_c.set_label(&label);
-                    note_entry_c.set_sensitive(true);
+                    if !closed.get() {
+                        send_btn_c.set_sensitive(true);
+                        let count = targets.len();
+                        let label = if count <= 1 { "Send".to_string() } else { format!("Send ({count})") };
+                        send_btn_c.set_label(&label);
+                        note_entry_c.set_sensitive(true);
+                    }
                 }
             });
         })
@@ -803,6 +925,13 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     send_btn.connect_clicked(move |_| (send_action)());
     let send_action2 = do_send.clone();
     note_entry.connect_activate(move |_| (send_action2)());
+
+    let slot_closed = refresh_slot.clone();
+    let closed_d = closed.clone();
+    dialog.connect_closed(move |_| {
+        closed_d.set(true);
+        slot_closed.borrow_mut().take();
+    });
 
     // Layout in dialog
     let sw = gtk::ScrolledWindow::new();

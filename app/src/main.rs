@@ -238,6 +238,7 @@ fn build_ui(app: &adw::Application) {
         active_feed: RefCell::new(None),
         active_pager: RefCell::new(None),
         self_ref: RefCell::new(std::rc::Weak::new()),
+        audio_hooks: RefCell::new(Vec::new()),
     });
     *ctx.self_ref.borrow_mut() = Rc::downgrade(&ctx);
 
@@ -341,9 +342,7 @@ fn build_ui(app: &adw::Application) {
             let m = !ctx.muted.get();
             ctx.store_audio(ctx.volume.get(), m);
             mute_btn.set_child(Some(&icons::image(if m { "mute" } else { "volume" }, "#ffffff", 22)));
-            if let Some(f) = ctx.active_feed.borrow().as_ref() {
-                f.apply_audio();
-            }
+            ctx.apply_audio();
         })
     };
     let tm = toggle_mute.clone();
@@ -406,6 +405,12 @@ fn build_ui(app: &adw::Application) {
         let (ctx, window, toggle_mute) = (ctx.clone(), window.clone(), toggle_mute.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            // An open sheet (comments, share, collections) owns the keys:
+            // Esc closes it rather than popping the page behind it, and
+            // j/k/space mustn't drive the video underneath.
+            if window.visible_dialog().is_some() {
                 return glib::Propagation::Proceed;
             }
             // Never steal typing.

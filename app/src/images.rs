@@ -1,10 +1,15 @@
 //! Async image loading: worker threads download + decode, results come back
 //! to the GTK main loop as ready `gdk::Texture`s. In-memory cache only.
+//!
+//! - One shared HTTP agent, so CDN connections (and TLS sessions) are reused.
+//! - Concurrent requests for the same image share one download.
+//! - The cache is bounded by decoded size and evicts least-recently-used.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use futures_channel::oneshot;
 use gtk::prelude::*;
@@ -13,21 +18,72 @@ use gtk::{gdk, glib};
 type Job = (String, u32, oneshot::Sender<Option<gdk::Texture>>);
 
 static QUEUE: OnceLock<async_channel::Sender<Job>> = OnceLock::new();
-
-thread_local! {
-    static CACHE: RefCell<HashMap<String, gdk::Texture>> = RefCell::new(HashMap::new());
-}
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 const WORKERS: usize = 6;
-const CACHE_MAX: usize = 400;
+/// Decoded bytes kept in memory (RGBA).
+const CACHE_BYTES: usize = 192 << 20;
+/// Largest image download.
+const IMAGE_LIMIT: u64 = 40 << 20;
+/// Largest file download (saved videos).
+const FILE_LIMIT: u64 = 2 << 30;
+
+struct Cache {
+    map: HashMap<String, (gdk::Texture, usize, u64)>, // texture, bytes, last use
+    bytes: usize,
+    clock: u64,
+}
+
+impl Cache {
+    fn get(&mut self, key: &str) -> Option<gdk::Texture> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.map.get_mut(key).map(|e| {
+            e.2 = clock;
+            e.0.clone()
+        })
+    }
+
+    fn insert(&mut self, key: String, tex: gdk::Texture) {
+        let size = (tex.width().max(0) as usize) * (tex.height().max(0) as usize) * 4;
+        self.clock += 1;
+        if let Some(old) = self.map.insert(key, (tex, size, self.clock)) {
+            self.bytes -= old.1;
+        }
+        self.bytes += size;
+        while self.bytes > CACHE_BYTES && self.map.len() > 1 {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.2).map(|(k, _)| k.clone()) else { break };
+            if let Some(e) = self.map.remove(&oldest) {
+                self.bytes -= e.1;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<Cache> = RefCell::new(Cache { map: HashMap::new(), bytes: 0, clock: 0 });
+    /// Downloads in flight: everyone else waiting for the same key.
+    static INFLIGHT: RefCell<HashMap<String, Vec<oneshot::Sender<Option<gdk::Texture>>>>> = RefCell::new(HashMap::new());
+}
 
 fn cache_key(url: &str, max_dim: u32) -> String {
     format!("{}#{max_dim}", url.split('?').next().unwrap_or(url))
 }
 
-pub fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
+fn agent() -> &'static ureq::Agent {
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .build()
+            .into()
+    })
+}
+
+fn fetch(url: &str, limit: u64) -> Option<Vec<u8>> {
     let h = crate::player::headers();
-    let mut req = ureq::get(url).header("Referer", "https://www.tiktok.com/");
+    let mut req = agent().get(url).header("Referer", "https://www.tiktok.com/");
     if !h.user_agent.is_empty() {
         req = req.header("User-Agent", &h.user_agent);
     }
@@ -36,8 +92,13 @@ pub fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
     }
     let resp = req.call().ok()?;
     let mut buf = Vec::new();
-    resp.into_body().into_reader().take(40 << 20).read_to_end(&mut buf).ok()?;
+    resp.into_body().into_reader().take(limit).read_to_end(&mut buf).ok()?;
     Some(buf)
+}
+
+/// Download a file (e.g. a video to save) with the session's CDN headers.
+pub fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
+    fetch(url, FILE_LIMIT)
 }
 
 fn decode(bytes: &[u8], max_dim: u32) -> Option<gdk::Texture> {
@@ -61,7 +122,7 @@ fn queue() -> &'static async_channel::Sender<Job> {
                     if reply.is_canceled() {
                         continue;
                     }
-                    let tex = fetch_bytes(&url).and_then(|b| decode(&b, max_dim));
+                    let tex = fetch(&url, IMAGE_LIMIT).and_then(|b| decode(&b, max_dim));
                     let _ = reply.send(tex);
                 }
             });
@@ -77,20 +138,39 @@ pub async fn load(url: &str, max_dim: u32) -> Option<gdk::Texture> {
         return None;
     }
     let key = cache_key(url, max_dim);
-    if let Some(t) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(t) = CACHE.with(|c| c.borrow_mut().get(&key)) {
         return Some(t);
     }
+    // Already downloading: wait for that one.
     let (tx, rx) = oneshot::channel();
-    queue().send((url.to_string(), max_dim, tx)).await.ok()?;
-    let tex = rx.await.ok()??;
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() >= CACHE_MAX {
-            c.clear();
+    let first = INFLIGHT.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.get_mut(&key) {
+            Some(waiters) => {
+                waiters.push(tx);
+                None
+            }
+            None => {
+                m.insert(key.clone(), Vec::new());
+                Some(tx)
+            }
         }
-        c.insert(key, tex.clone());
     });
-    Some(tex)
+    let Some(tx) = first else {
+        return rx.await.ok().flatten();
+    };
+    let tex = match queue().send((url.to_string(), max_dim, tx)).await {
+        Ok(()) => rx.await.ok().flatten(),
+        Err(_) => None,
+    };
+    if let Some(t) = &tex {
+        CACHE.with(|c| c.borrow_mut().insert(key.clone(), t.clone()));
+    }
+    let waiters = INFLIGHT.with(|m| m.borrow_mut().remove(&key)).unwrap_or_default();
+    for w in waiters {
+        let _ = w.send(tex.clone());
+    }
+    tex
 }
 
 /// Fill a `gtk::Picture` once the image arrives (no-op if the widget is gone).

@@ -23,7 +23,8 @@ pub fn n(v: &Value, k: &str) -> i64 {
 pub fn b(v: &Value, k: &str) -> bool {
     match v.get(k) {
         Some(Value::Bool(x)) => *x,
-        Some(Value::Number(x)) => x.as_i64().unwrap_or(0) != 0,
+        Some(Value::Number(x)) => x.as_i64().unwrap_or_else(|| x.as_f64().unwrap_or(0.0) as i64) != 0,
+        Some(Value::String(x)) => matches!(x.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
         _ => false,
     }
 }
@@ -74,7 +75,10 @@ impl Author {
             .find(|x| !x.is_empty())
             .unwrap_or_else(|| avatar.clone());
         Author {
-            id: [s(v, "id"), s(v, "uid")].into_iter().find(|x| !x.is_empty()).unwrap_or_default(),
+            id: [s(v, "id"), s(v, "uid"), s(v, "userId")]
+                .into_iter()
+                .find(|x| !x.is_empty())
+                .unwrap_or_default(),
             unique_id: [s(v, "uniqueId"), s(v, "unique_id")]
                 .into_iter()
                 .find(|x| !x.is_empty())
@@ -87,7 +91,10 @@ impl Author {
             verified: b(v, "verified"),
             private: b(v, "privateAccount"),
             relation: n(v, "relation"),
-            room_id: s(v, "roomId"),
+            room_id: [s(v, "roomId"), s(v, "roomID"), s(v, "room_id")]
+                .into_iter()
+                .find(|x| !x.is_empty())
+                .unwrap_or_default(),
         }
     }
 }
@@ -222,7 +229,10 @@ impl Item {
     }
 
     pub fn from_json(v: &Value) -> Option<Item> {
-        let id = s(v, "id");
+        let id = [s(v, "id"), s(v, "awemeId"), s(v, "aweme_id"), s(v, "itemId")]
+            .into_iter()
+            .find(|x| !x.is_empty())
+            .unwrap_or_default();
         if id.is_empty() {
             return None;
         }

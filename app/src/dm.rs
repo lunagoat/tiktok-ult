@@ -30,7 +30,7 @@ pub struct Conversation {
 }
 
 thread_local! {
-    static RECENT_CONVERSATIONS: RefCell<Vec<Conversation>> = RefCell::new(Vec::new());
+    static RECENT_CONVERSATIONS: RefCell<Vec<Conversation>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn cached_conversations() -> Vec<Conversation> {
@@ -488,52 +488,63 @@ fn open_chat(ctx: &Rc<Ctx>, title: &str) {
     let alive = Rc::new(Cell::new(true));
     {
         let (ctx, alive) = (ctx.clone(), alive.clone());
-        let (list, status, sw, title_label) = (list.downgrade(), status.downgrade(), sw.downgrade(), title_label.downgrade());
+        let (list, status, sw, title_label, page) = (
+            list.downgrade(),
+            status.downgrade(),
+            sw.downgrade(),
+            title_label.downgrade(),
+            root.downgrade(),
+        );
         glib::spawn_future_local(async move {
             let mut last = String::new();
             let mut empty_polls = 0;
             while alive.get() {
-                let Some(list) = list.upgrade() else { break };
-                match exec(&ctx, CHAT_JS).await {
-                    Ok(v) => {
-                        let items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-                        let sig = serde_json::to_string(&items).unwrap_or_default();
-                        if !items.is_empty() && sig != last {
-                            last = sig;
-                            while let Some(c) = list.first_child() {
-                                list.remove(&c);
-                            }
-                            for m in &items {
-                                list.append(&bubble(&ctx, m));
-                            }
-                            if let Some(st) = status.upgrade() {
-                                st.set_visible(false);
-                            }
-                            let name = s(&v, "name");
-                            if let (Some(t), false) = (title_label.upgrade(), name.is_empty()) {
-                                t.set_text(&name);
-                            }
-                            // Jump to the newest message once it is laid out.
-                            let sw = sw.clone();
-                            glib::timeout_add_local_once(Duration::from_millis(80), move || {
-                                if let Some(sw) = sw.upgrade() {
-                                    let a = sw.vadjustment();
-                                    a.set_value(a.upper() - a.page_size());
+                let (Some(list), Some(p)) = (list.upgrade(), page.upgrade()) else { break };
+                if p.root().is_none() {
+                    break;
+                }
+                if p.is_mapped() {
+                    match exec(&ctx, CHAT_JS).await {
+                        Ok(v) => {
+                            let items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let sig = serde_json::to_string(&items).unwrap_or_default();
+                            if !items.is_empty() && sig != last {
+                                last = sig;
+                                while let Some(c) = list.first_child() {
+                                    list.remove(&c);
                                 }
-                            });
-                        } else if items.is_empty() {
-                            empty_polls += 1;
-                            if empty_polls == 6 {
+                                for m in &items {
+                                    list.append(&bubble(&ctx, m));
+                                }
                                 if let Some(st) = status.upgrade() {
-                                    st.set_text("No messages yet");
+                                    st.set_visible(false);
+                                }
+                                let name = s(&v, "name");
+                                if let (Some(t), false) = (title_label.upgrade(), name.is_empty()) {
+                                    t.set_text(&name);
+                                }
+                                // Jump to the newest message once it is laid out.
+                                let sw = sw.clone();
+                                glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                                    if let Some(sw) = sw.upgrade() {
+                                        let a = sw.vadjustment();
+                                        a.set_value(a.upper() - a.page_size());
+                                    }
+                                });
+                            } else if items.is_empty() {
+                                empty_polls += 1;
+                                if empty_polls == 6 {
+                                    if let Some(st) = status.upgrade() {
+                                        st.set_text("No messages yet");
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(e) => {
-                        if let Some(st) = status.upgrade() {
-                            st.set_visible(true);
-                            st.set_text(&format!("Couldn't read messages\n{e}"));
+                        Err(e) => {
+                            if let Some(st) = status.upgrade() {
+                                st.set_visible(true);
+                                st.set_text(&format!("Couldn't read messages\n{e}"));
+                            }
                         }
                     }
                 }
@@ -541,7 +552,17 @@ fn open_chat(ctx: &Rc<Ctx>, title: &str) {
             }
         });
     }
-    root.connect_unrealize(move |_| alive.set(false));
+    {
+        let alive = alive.clone();
+        root.connect_unrealize(move |w| {
+            let (alive, w) = (alive.clone(), w.downgrade());
+            glib::idle_add_local_once(move || {
+                if w.upgrade().map(|w| w.root().is_none()).unwrap_or(true) {
+                    alive.set(false);
+                }
+            });
+        });
+    }
     ctx.push(title, &root);
 }
 
@@ -616,8 +637,11 @@ pub fn open(ctx: &Rc<Ctx>) {
             let mut last = String::new();
             let mut tries = 0;
             while alive.get() {
-                let Some(list) = list.upgrade() else { break };
-                if page.upgrade().map(|p| p.is_mapped()).unwrap_or(false) {
+                let (Some(list), Some(p)) = (list.upgrade(), page.upgrade()) else { break };
+                if p.root().is_none() {
+                    break;
+                }
+                if p.is_mapped() {
                     if let Ok(Value::Array(rows)) = exec(&ctx, LIST_JS).await {
                         let sig = serde_json::to_string(&rows).unwrap_or_default();
                         if !rows.is_empty() && sig != last {

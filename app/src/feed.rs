@@ -50,6 +50,7 @@ pub struct FeedInner {
     pages: RefCell<HashMap<i32, Rc<VideoPage>>>,
     loader: RefCell<Option<Loader>>,
     loading: Cell<bool>,
+    load_generation: Cell<u64>,
     exhausted: Cell<bool>,
     mapped: Cell<bool>,
     empty_text: RefCell<String>,
@@ -97,6 +98,7 @@ impl FeedView {
             pages: RefCell::new(HashMap::new()),
             loader: RefCell::new(None),
             loading: Cell::new(false),
+            load_generation: Cell::new(0),
             exhausted: Cell::new(false),
             mapped: Cell::new(false),
             empty_text: RefCell::new("Nothing here yet".into()),
@@ -233,6 +235,7 @@ impl FeedView {
     /// Show a fixed list starting at `index`; `loader` (optional) continues it.
     pub fn set_items(&self, items: Vec<Item>, index: usize, loader: Option<Loader>) {
         let i = &self.0;
+        i.load_generation.set(i.load_generation.get().wrapping_add(1));
         *i.loader.borrow_mut() = loader;
         i.exhausted.set(i.loader.borrow().is_none());
         i.loading.set(false);
@@ -248,6 +251,7 @@ impl FeedView {
 
     pub fn reload(&self) {
         let i = &self.0;
+        i.load_generation.set(i.load_generation.get().wrapping_add(1));
         i.items.borrow_mut().clear();
         i.seen.borrow_mut().clear();
         i.exhausted.set(false);
@@ -275,12 +279,14 @@ impl FeedView {
             self.set_status(Status::Loading);
         }
         let w = self.weak();
+        let generation = i.load_generation.get();
         glib::spawn_future_local(async move {
             // Feeds occasionally return only already-seen items; retry a few times.
             let mut result = Ok(0usize);
             for _ in 0..3 {
                 let batch = loader().await;
                 let Some(inner) = w.upgrade() else { return };
+                if inner.load_generation.get() != generation { return; }
                 match batch {
                     Ok(items) => {
                         if items.is_empty() {
@@ -311,6 +317,7 @@ impl FeedView {
                 }
             }
             let Some(inner) = w.upgrade() else { return };
+            if inner.load_generation.get() != generation { return; }
             inner.loading.set(false);
             let f = FeedView(inner);
             let n = f.0.items.borrow().len();
@@ -624,8 +631,9 @@ impl VideoPage {
             desc.set_ellipsize(pango::EllipsizeMode::End);
             desc.add_css_class("ttu-desc");
             let click = gtk::GestureClick::new();
-            let d = desc.clone();
+            let d = desc.downgrade();
             click.connect_released(move |g, _, _, _| {
+                let Some(d) = d.upgrade() else { return };
                 // Tap to expand/collapse (links are handled by the label first).
                 if d.lines() == 2 {
                     d.set_lines(-1);
@@ -1024,17 +1032,20 @@ impl VideoPage {
             self.apply_audio();
             self.player.set_audio_enabled(true);
             self.player.play();
-            let w = Rc::downgrade(self);
-            let id = glib::timeout_add_local(Duration::from_millis(100), move || {
-                let Some(p) = w.upgrade() else { return glib::ControlFlow::Break };
-                let d = p.player.duration();
-                if d > 0.0 && !p.dragging_progress.get() {
-                    p.progress.set_value(p.player.position() / d);
+            // Slideshows have no progress control to update.
+            if self.picture.is_some() {
+                let w = Rc::downgrade(self);
+                let id = glib::timeout_add_local(Duration::from_millis(100), move || {
+                    let Some(p) = w.upgrade() else { return glib::ControlFlow::Break };
+                    let d = p.player.duration();
+                    if d > 0.0 && !p.dragging_progress.get() {
+                        p.progress.set_value(p.player.position() / d);
+                    }
+                    glib::ControlFlow::Continue
+                });
+                if let Some(old) = self.tick.borrow_mut().replace(id) {
+                    old.remove();
                 }
-                glib::ControlFlow::Continue
-            });
-            if let Some(old) = self.tick.borrow_mut().replace(id) {
-                old.remove();
             }
             self.start_slides();
         } else {
@@ -1093,7 +1104,7 @@ impl VideoPage {
     pub fn seek_relative(&self, secs: f64) {
         let d = self.player.duration();
         if d > 0.0 {
-            self.player.seek((self.player.position() + secs).clamp(0.0, d - 0.2));
+            self.player.seek((self.player.position() + secs).clamp(0.0, (d - 0.2).max(0.0)));
         }
     }
 
@@ -1332,5 +1343,11 @@ impl VideoPage {
             }
         }
         self.player.stop();
+    }
+}
+
+impl Drop for VideoPage {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }

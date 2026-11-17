@@ -243,11 +243,6 @@ button.ttu-s-segbtn {
 button.ttu-s-segbtn:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
 button.ttu-s-segbtn.active { background: #fff; color: #000; font-weight: 700; }
 
-.ttu-s-status {
-  color: rgba(255, 255, 255, 0.8);
-  font-size: 15px;
-}
-
 .ttu-s-hint { background: #000; }
 .ttu-s-hint .title { color: #fff; }
 .ttu-s-hint .description { color: rgba(255, 255, 255, 0.6); }

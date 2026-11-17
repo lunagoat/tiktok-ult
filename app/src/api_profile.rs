@@ -83,7 +83,7 @@ pub async fn user_videos(
     crate::api::check(&v)?;
     let items = Item::list_from(&v, "itemList");
     let next = crate::model::s(&v, "cursor");
-    let has_more = crate::model::b(&v, "hasMore");
+    let has_more = crate::model::b(&v, "hasMore") || crate::model::b(&v, "has_more");
     Ok((items, next, has_more))
 }
 
@@ -114,7 +114,7 @@ pub async fn user_liked(
     crate::api::check(&v)?;
     let items = Item::list_from(&v, "itemList");
     let next = crate::model::s(&v, "cursor");
-    let has_more = crate::model::b(&v, "hasMore");
+    let has_more = crate::model::b(&v, "hasMore") || crate::model::b(&v, "has_more");
     Ok((items, next, has_more))
 }
 
@@ -145,7 +145,7 @@ pub async fn user_favourites(
     crate::api::check(&v)?;
     let items = Item::list_from(&v, "itemList");
     let next = crate::model::s(&v, "cursor");
-    let has_more = crate::model::b(&v, "hasMore");
+    let has_more = crate::model::b(&v, "hasMore") || crate::model::b(&v, "has_more");
     Ok((items, next, has_more))
 }
 
@@ -170,7 +170,7 @@ pub async fn collections(bridge: &Bridge) -> Result<Vec<crate::model::Collection
             }
         }
         let next = crate::model::s(&v, "cursor");
-        if !crate::model::b(&v, "hasMore") { break; }
+        if !(crate::model::b(&v, "hasMore") || crate::model::b(&v, "has_more")) { break; }
         if next.is_empty() || next == cursor || list.is_empty() {
             return Err("TikTok returned an incomplete collection list; try again".into());
         }
@@ -195,7 +195,11 @@ pub async fn collection_items(
         item.collection_id = id.to_string();
         item.saved = true;
     }
-    Ok((items, crate::model::s(&v, "cursor"), crate::model::b(&v, "hasMore")))
+    Ok((
+        items,
+        crate::model::s(&v, "cursor"),
+        crate::model::b(&v, "hasMore") || crate::model::b(&v, "has_more"),
+    ))
 }
 
 /// TikTok web chunk 72184 uses this endpoint and the shared cursor list helper.
@@ -210,5 +214,9 @@ pub async fn user_reposts(
     if !v.get("itemList").is_some_and(Value::is_array) {
         return Err("Reposts are unavailable or private".into());
     }
-    Ok((Item::list_from(&v, "itemList"), crate::model::s(&v, "cursor"), crate::model::b(&v, "hasMore")))
+    Ok((
+        Item::list_from(&v, "itemList"),
+        crate::model::s(&v, "cursor"),
+        crate::model::b(&v, "hasMore") || crate::model::b(&v, "has_more"),
+    ))
 }
