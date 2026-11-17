@@ -165,10 +165,23 @@ pub async fn send_video_message(
 
     click_at(ctx, &editor_at).await?;
     pause(150).await;
+    let text_now = || async { exec(ctx, EDITOR_TEXT_JS).await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default() };
     ctx.bridge.aux(json!({"op": "type", "tab": TAB, "text": share_url})).await?;
-    pause(120).await;
-    let typed = exec(ctx, EDITOR_TEXT_JS).await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    pause(150).await;
+    let mut typed = text_now().await;
     if !typed.contains(share_url) {
+        // Focus can lag the click: once more.
+        tlog!("dm: input box holds {typed:?} after typing; retrying");
+        click_at(ctx, &editor_at).await?;
+        pause(300).await;
+        if !text_now().await.contains(share_url) {
+            ctx.bridge.aux(json!({"op": "type", "tab": TAB, "text": share_url})).await?;
+            pause(200).await;
+        }
+        typed = text_now().await;
+    }
+    if !typed.contains(share_url) {
+        tlog!("dm: input box holds {typed:?}; giving up");
         return Err("couldn't type into TikTok's message box".into());
     }
     ctx.bridge.aux(json!({"op": "key", "tab": TAB, "key": "Enter"})).await?;
