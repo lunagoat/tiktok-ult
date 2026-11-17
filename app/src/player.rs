@@ -41,6 +41,8 @@ struct Inner {
     url_idx: Cell<usize>,
     want_playing: Cell<bool>,
     looping: Cell<bool>,
+    rate: Cell<f64>,
+    rate_pending: Cell<bool>,
     live: Cell<bool>,
     started: Cell<bool>,
     buffering: Cell<bool>,
@@ -74,6 +76,13 @@ impl Player {
             .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
             .expect("audio sink");
         playbin.set_property("audio-sink", &audio_sink);
+        // Keep the filter installed at 1x too, avoiding pipeline rebuilds during
+        // a hold. scaletempo passes normal-rate audio through unchanged.
+        if let Ok(tempo) = gst::ElementFactory::make("scaletempo").build() {
+            playbin.set_property("audio-filter", &tempo);
+        } else {
+            tlog!("player: scaletempo unavailable; speed changes may alter pitch");
+        }
 
         // Notifications may arrive on PulseAudio's thread. Post to the bus;
         // the local bus watch below owns all access to GTK/Rc state.
@@ -148,6 +157,8 @@ impl Player {
             url_idx: Cell::new(0),
             want_playing: Cell::new(false),
             looping: Cell::new(true),
+            rate: Cell::new(1.0),
+            rate_pending: Cell::new(false),
             live: Cell::new(false),
             started: Cell::new(false),
             buffering: Cell::new(false),
@@ -201,12 +212,13 @@ impl Player {
                     }
                 }
             }
+            MessageView::AsyncDone(_) if i.rate_pending.get() && !i.live.get() => {
+                // A newly loaded URI cannot accept a rate seek until preroll.
+                self.seek(self.position());
+            }
             MessageView::Eos(_) => {
                 if i.looping.get() && !i.live.get() {
-                    let _ = i.playbin.seek_simple(
-                        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-                        gst::ClockTime::ZERO,
-                    );
+                    self.seek(0.0);
                 }
                 let callback = i.on_eos.borrow().clone();
                 if let Some(cb) = callback {
@@ -222,6 +234,7 @@ impl Player {
                     i.url_idx.set(next);
                     i.buffering.set(false);
                     let _ = i.playbin.set_state(gst::State::Null);
+                    i.rate_pending.set(i.rate.get() != 1.0);
                     i.playbin.set_property("uri", &url);
                     self.apply_state();
                 } else {
@@ -266,6 +279,7 @@ impl Player {
         let _ = i.playbin.set_state(gst::State::Null);
         self.kill_remux();
         i.live.set(false);
+        i.rate_pending.set(i.rate.get() != 1.0);
         i.started.set(false);
         i.buffering.set(false);
         i.url_idx.set(0);
@@ -402,18 +416,14 @@ impl Player {
     }
 
     pub fn set_rate(&self, rate: f64) {
-        if !rate.is_finite() || rate <= 0.0 {
+        if !rate.is_finite() || rate <= 0.0 || self.0.live.get() {
             return;
         }
-        let Some(pos) = self.0.playbin.query_position::<gst::ClockTime>() else { return };
-        let _ = self.0.playbin.seek(
-            rate,
-            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-            gst::SeekType::Set,
-            pos,
-            gst::SeekType::None,
-            gst::ClockTime::NONE,
-        );
+        if self.0.rate.replace(rate) == rate && !self.0.rate_pending.get() {
+            return;
+        }
+        self.0.rate_pending.set(true);
+        self.seek(self.position());
     }
 
     /// Seconds.
@@ -440,10 +450,18 @@ impl Player {
         }
         let nanos = ((secs.max(0.0) * 1e9) as u64).min(u64::MAX - 1);
         let t = gst::ClockTime::from_nseconds(nanos);
-        let _ = self
-            .0
-            .playbin
-            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, t);
+        if self.0.live.get() { return; }
+        // Clear before sending: the flushing seek itself produces AsyncDone.
+        let pending = self.0.rate_pending.replace(false);
+        if let Err(e) = self.0.playbin.seek(
+            self.0.rate.get(),
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set, t,
+            gst::SeekType::None, gst::ClockTime::NONE,
+        ) {
+            self.0.rate_pending.set(pending);
+            tlog!("player: seek deferred/failed: {e}");
+        }
     }
 
     pub fn on_first_frame(&self, f: impl Fn() + 'static) {
@@ -475,5 +493,76 @@ impl Drop for Inner {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn pump_until(context: &glib::MainContext, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while context.pending() { context.iteration(false); }
+            if condition() { return; }
+            assert!(Instant::now() < deadline, "media operation timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn speed_survives_preroll_seek_pause_loop_and_reload() {
+        gst::init().unwrap();
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| {
+            // Real media and a clocked fake sink exercise segment propagation
+            // without a display, network, or an audible system audio stream.
+            let path = std::env::temp_dir().join(format!("ttu-speed-{}.wav", std::process::id()));
+            let bytes = 48000u32 * 2 * 3;
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&48000u32.to_le_bytes());
+            wav.extend_from_slice(&96000u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&bytes.to_le_bytes());
+            wav.resize(wav.len() + bytes as usize, 0);
+            std::fs::write(&path, wav).unwrap();
+            let player = Player::new(false);
+            let sink = gst::ElementFactory::make("fakesink").property("sync", true).build().unwrap();
+            player.0.playbin.set_property("audio-sink", &sink);
+            let tempo = player.0.playbin.property::<Option<gst::Element>>("audio-filter").expect("scaletempo installed");
+            let uri = glib::filename_to_uri(&path, None).unwrap().to_string();
+            player.set_rate(2.0);
+            player.load(vec![uri.clone()]);
+            player.play();
+            pump_until(&context, || player.position() > 0.1 && tempo.property::<f64>("rate") == 2.0);
+            player.set_rate(0.75);
+            player.seek(1.0);
+            pump_until(&context, || (1.0..1.5).contains(&player.position()) && tempo.property::<f64>("rate") == 0.75);
+            player.pause();
+            player.0.playbin.state(gst::ClockTime::from_seconds(2)).0.unwrap();
+            player.seek(1.5);
+            pump_until(&context, || (player.position() - 1.5).abs() < 0.05 && !player.0.rate_pending.get());
+            assert_eq!(tempo.property::<f64>("rate"), 0.75);
+            let loops = Rc::new(Cell::new(0));
+            let count = loops.clone();
+            player.on_eos(move || count.set(count.get() + 1));
+            player.seek(2.9);
+            player.play();
+            pump_until(&context, || loops.get() > 0 && player.position() < 0.8);
+            assert_eq!(tempo.property::<f64>("rate"), 0.75);
+            player.load(vec![uri]);
+            pump_until(&context, || player.position() > 0.1 && tempo.property::<f64>("rate") == 0.75 && !player.0.rate_pending.get());
+            player.stop();
+            std::fs::remove_file(path).unwrap();
+        }).unwrap();
     }
 }

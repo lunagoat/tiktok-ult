@@ -408,6 +408,15 @@ async function auxCommand(id, cmd) {
         await cdp('Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, base), s);
         return ok('key');
       }
+      case 'file': {
+        // Put a local file on an <input type=file> (uploads), as if picked
+        // in the file chooser. cmd.selector picks the input.
+        const r = await cdp('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(String(cmd.selector || 'input[type=file]'))})` }, s);
+        const objectId = r.result && r.result.objectId;
+        if (!objectId) throw new Error('file input not found');
+        await cdp('DOM.setFileInputFiles', { files: [String(cmd.path)], objectId }, s);
+        return ok('file set');
+      }
       case 'click': {
         const p = { x: Number(cmd.x), y: Number(cmd.y), button: 'left', clickCount: 1 };
         await cdp('Input.dispatchMouseEvent', Object.assign({ type: 'mouseMoved' }, p), s);

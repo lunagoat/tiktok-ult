@@ -34,6 +34,7 @@ mod profile;
 mod search;
 mod share;
 mod share_card;
+mod upload;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -235,6 +236,7 @@ fn build_ui(app: &adw::Application) {
         toasts,
         muted: Cell::new(saved_muted),
         volume: Cell::new(saved_volume),
+        playback_speed: Cell::new(1.0),
         active_feed: RefCell::new(None),
         active_pager: RefCell::new(None),
         self_ref: RefCell::new(std::rc::Weak::new()),
@@ -374,6 +376,19 @@ fn build_ui(app: &adw::Application) {
         })
         .collect();
     tab_buttons[0].1.add_css_class("active");
+    // Create (+): opens the upload screen; not a tab of its own.
+    {
+        let create = gtk::Button::new();
+        create.set_child(Some(&icons::image("add", "#000000", 22)));
+        create.add_css_class("ttu-create");
+        create.set_tooltip_text(Some("Post a video"));
+        create.set_focus_on_click(false);
+        create.set_valign(gtk::Align::Center);
+        create.set_halign(gtk::Align::Center);
+        tabbar.insert_child_after(&create, Some(&tab_buttons[1].1));
+        let c = ctx.clone();
+        create.connect_clicked(move |_| upload::open(&c));
+    }
     for (name, b) in &tab_buttons {
         let (stack, all, name, for_you) = (stack.clone(), tab_buttons.clone(), name.clone(), for_you.clone());
         b.connect_clicked(move |_| {
@@ -471,6 +486,12 @@ fn build_ui(app: &adw::Application) {
                     if let Some(p) = page {
                         p.open_share()
                     }
+                }
+                gdk::Key::comma | gdk::Key::less => {
+                    if let Some(p) = page { p.step_speed(-1); }
+                }
+                gdk::Key::period | gdk::Key::greater => {
+                    if let Some(p) = page { p.step_speed(1); }
                 }
                 gdk::Key::Left => {
                     if let Some(p) = page {

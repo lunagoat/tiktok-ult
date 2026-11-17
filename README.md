@@ -30,9 +30,11 @@ gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ffmpeg`.
 | Like | double-click, `L` |
 | Repost / remove repost | `R` |
 | Favourite / comments / share | `F` / `C` / `S` |
+| Playback speed | hold right third for temporary 2x; hold then drag down/up to choose 0.5–2x; share → Playback speed; `,`/`.` or `<`/`>` to step |
 | Seek | progress bar, `←`/`→` |
 | Mute | `M` |
 | Search | `/` |
+| Post a video | `+` in the tab bar (posted through TikTok Studio in the background) |
 | Back | `Esc` |
 
 ## Phone-sized window on Hyprland

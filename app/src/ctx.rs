@@ -23,6 +23,8 @@ pub struct Ctx {
     pub toasts: adw::ToastOverlay,
     pub muted: Cell<bool>,
     pub volume: Cell<f64>,
+    /// Playback speed shared by feed videos for this session.
+    pub playback_speed: Cell<f64>,
     /// The feed currently on screen, if any (target of keyboard shortcuts).
     pub active_feed: RefCell<Option<FeedView>>,
     /// A non-feed pager on screen (LIVE) that should get next/previous keys.

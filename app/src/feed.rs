@@ -22,6 +22,8 @@ pub type LoadFuture = Pin<Box<dyn Future<Output = Result<Vec<Item>, String>>>>;
 /// Returns the next batch of items; an empty batch means the feed is exhausted.
 pub type Loader = Rc<dyn Fn() -> LoadFuture>;
 
+pub const PLAYBACK_SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
 const WHITE: &str = "#ffffff";
 const RED: &str = "#fe2c55";
 const YELLOW: &str = "#face15";
@@ -460,6 +462,12 @@ pub struct VideoPage {
     pause_icon: gtk::Image,
     progress: gtk::Scale,
     seek_time: gtk::Label,
+    speed_pill: gtk::Label,
+    hold_timer: RefCell<Option<glib::SourceId>>,
+    hold_active: Cell<bool>,
+    hold_dragged: Cell<bool>,
+    hold_speed: Cell<f64>,
+    suppress_hold_click: Cell<bool>,
     like_icon: gtk::Image,
     like_count: gtk::Label,
     save_icon: gtk::Image,
@@ -748,6 +756,15 @@ impl VideoPage {
         seek_time.set_visible(false);
         root.add_overlay(&seek_time);
 
+        let speed_pill = gtk::Label::new(None);
+        speed_pill.add_css_class("ttu-speed-pill");
+        speed_pill.set_halign(gtk::Align::Center);
+        speed_pill.set_valign(gtk::Align::Start);
+        speed_pill.set_margin_top(28);
+        speed_pill.set_can_target(false);
+        speed_pill.set_visible(false);
+        root.add_overlay(&speed_pill);
+
         let page = Rc::new(VideoPage {
             root,
             ctx: ctx.clone(),
@@ -761,6 +778,12 @@ impl VideoPage {
             pause_icon,
             progress,
             seek_time,
+            speed_pill,
+            hold_timer: RefCell::new(None),
+            hold_active: Cell::new(false),
+            hold_dragged: Cell::new(false),
+            hold_speed: Cell::new(2.0),
+            suppress_hold_click: Cell::new(false),
             like_icon,
             like_count,
             save_icon,
@@ -884,8 +907,13 @@ impl VideoPage {
         let click = gtk::GestureClick::new();
         click.set_button(gtk::gdk::BUTTON_PRIMARY);
         let w = Rc::downgrade(&page);
+        click.connect_pressed(move |_, _, _, _| {
+            if let Some(p) = w.upgrade() { p.suppress_hold_click.set(false); }
+        });
+        let w = Rc::downgrade(&page);
         click.connect_released(move |_, n, x, y| {
             let Some(p) = w.upgrade() else { return };
+            if p.suppress_hold_click.get() { return; }
             if let Some(id) = p.click_timer.borrow_mut().take() {
                 id.remove();
             }
@@ -906,6 +934,76 @@ impl VideoPage {
             *p.click_timer.borrow_mut() = Some(id);
         });
         page.root.add_controller(click);
+
+        // This child gesture stays unclaimed during the hold delay, letting
+        // the pager claim quick vertical swipes. Claiming at timeout denies
+        // the ancestor pager before any subsequent speed-scrubbing motion.
+        let hold = gtk::GestureDrag::new();
+        hold.set_button(gtk::gdk::BUTTON_PRIMARY);
+        let w = Rc::downgrade(&page);
+        hold.connect_drag_begin(move |g, x, y| {
+            let Some(p) = w.upgrade() else { return };
+            p.finish_speed_hold(false);
+            if p.picture.is_none() || !p.active.get() || x < p.root.width() as f64 * 2.0 / 3.0 {
+                g.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
+            // Never intercept the action rail, captions or progress control.
+            let mut target = p.root.pick(x, y, gtk::PickFlags::DEFAULT);
+            while let Some(widget) = target {
+                if widget == p.root { break; }
+                if widget.is::<gtk::Button>() || widget.is::<gtk::Range>() || widget.is::<gtk::Label>() {
+                    g.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                target = widget.parent();
+            }
+            let weak_g = g.downgrade();
+            let w = Rc::downgrade(&p);
+            let timer = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                let (Some(p), Some(g)) = (w.upgrade(), weak_g.upgrade()) else { return };
+                p.hold_timer.borrow_mut().take();
+                if !p.active.get() || !g.is_active() { return; }
+                p.hold_active.set(true);
+                p.suppress_hold_click.set(true);
+                if let Some(id) = p.click_timer.borrow_mut().take() { id.remove(); }
+                if !g.set_state(gtk::EventSequenceState::Claimed) {
+                    p.finish_speed_hold(false);
+                    return;
+                }
+                p.hold_speed.set(2.0);
+                p.player.set_rate(2.0);
+                p.player.play();
+                p.show_speed(2.0);
+            });
+            *p.hold_timer.borrow_mut() = Some(timer);
+        });
+        let w = Rc::downgrade(&page);
+        hold.connect_drag_update(move |g, dx, dy| {
+            let Some(p) = w.upgrade() else { return };
+            if !p.hold_active.get() {
+                if dx.abs() >= 10.0 || dy.abs() >= 10.0 {
+                    p.finish_speed_hold(false);
+                    g.set_state(gtk::EventSequenceState::Denied);
+                }
+                return;
+            }
+            let steps = (dy / 40.0).round() as i32;
+            if steps != 0 { p.hold_dragged.set(true); }
+            let speed = PLAYBACK_SPEEDS[(5 - steps).clamp(0, 5) as usize];
+            p.hold_speed.set(speed);
+            p.player.set_rate(speed);
+            p.show_speed(speed);
+        });
+        let w = Rc::downgrade(&page);
+        hold.connect_drag_end(move |_, _, _| {
+            if let Some(p) = w.upgrade() { p.finish_speed_hold(true); }
+        });
+        let w = Rc::downgrade(&page);
+        hold.connect_cancel(move |_, _| {
+            if let Some(p) = w.upgrade() { p.finish_speed_hold(false); }
+        });
+        page.root.add_controller(hold);
 
         // seeking
         // Observe raw events without competing with GtkRange's drag gesture.
@@ -1031,6 +1129,7 @@ impl VideoPage {
             self.pause_icon.set_visible(false);
             self.apply_audio();
             self.player.set_audio_enabled(true);
+            self.player.set_rate(self.ctx.playback_speed.get());
             self.player.play();
             // Slideshows have no progress control to update.
             if self.picture.is_some() {
@@ -1049,6 +1148,7 @@ impl VideoPage {
             }
             self.start_slides();
         } else {
+            self.finish_speed_hold(false);
             let (volume, muted) = self.player.audio_settings();
             self.ctx.store_audio(volume, muted);
             self.player.pause();
@@ -1099,6 +1199,36 @@ impl VideoPage {
         } else {
             self.player.play();
         }
+    }
+
+    fn show_speed(&self, speed: f64) {
+        self.speed_pill.set_label(&format!("{speed}x ▸▸"));
+        self.speed_pill.set_visible(true);
+    }
+
+    fn finish_speed_hold(&self, commit: bool) {
+        if let Some(id) = self.hold_timer.borrow_mut().take() { id.remove(); }
+        if !self.hold_active.replace(false) { return; }
+        if commit && self.hold_dragged.get() {
+            self.ctx.playback_speed.set(self.hold_speed.get());
+            self.ctx.toast(&format!("Playback speed: {}x", self.hold_speed.get()));
+        }
+        self.hold_dragged.set(false);
+        self.speed_pill.set_visible(false);
+        self.player.set_rate(self.ctx.playback_speed.get());
+        if self.user_paused.get() { self.player.pause(); }
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        if !PLAYBACK_SPEEDS.contains(&speed) { return; }
+        self.ctx.playback_speed.set(speed);
+        self.player.set_rate(speed);
+        self.ctx.toast(&format!("Playback speed: {speed}x"));
+    }
+
+    pub fn step_speed(&self, step: i32) {
+        let index = PLAYBACK_SPEEDS.iter().position(|s| *s == self.ctx.playback_speed.get()).unwrap_or(2);
+        self.set_speed(PLAYBACK_SPEEDS[(index as i32 + step).clamp(0, 5) as usize]);
     }
 
     pub fn seek_relative(&self, secs: f64) {
@@ -1332,6 +1462,7 @@ impl VideoPage {
     }
 
     fn teardown(&self) {
+        self.finish_speed_hold(false);
         if self.active.get() {
             let (volume, muted) = self.player.audio_settings();
             self.ctx.store_audio(volume, muted);

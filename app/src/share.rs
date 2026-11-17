@@ -364,6 +364,40 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     list.append(&dl);
     list.append(&web);
     list.append(&tt);
+    let speed = row("play", "Playback speed", &format!("{}x", ctx.playback_speed.get()));
+    list.append(&speed);
+    let (c, d) = (ctx.clone(), dialog.clone());
+    speed.connect_activated(move |_| {
+        d.close();
+        let chooser = adw::Dialog::new();
+        chooser.set_title("Playback speed");
+        chooser.set_content_width(280);
+        let choices = gtk::ListBox::new();
+        choices.set_selection_mode(gtk::SelectionMode::None);
+        choices.add_css_class("boxed-list");
+        choices.set_margin_start(16);
+        choices.set_margin_end(16);
+        choices.set_margin_bottom(16);
+        for rate in crate::feed::PLAYBACK_SPEEDS {
+            let choice = adw::ActionRow::new();
+            choice.set_title(&format!("{rate}x"));
+            choice.set_activatable(true);
+            if rate == c.playback_speed.get() { choice.set_subtitle("Selected"); }
+            let (c, chooser) = (c.clone(), chooser.clone());
+            choice.connect_activated(move |_| {
+                let page = c.active_feed.borrow().as_ref().and_then(|f| f.current_page());
+                if let Some(page) = page { page.set_speed(rate); }
+                else { c.playback_speed.set(rate); }
+                chooser.close();
+            });
+            choices.append(&choice);
+        }
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::new());
+        view.set_content(Some(&choices));
+        chooser.set_child(Some(&view));
+        chooser.present(Some(&c.window));
+    });
     main_box.append(&list);
 
     let (c, d, it) = (ctx.clone(), dialog.clone(), item.clone());
