@@ -114,6 +114,35 @@ impl FeedView {
 
     fn wire(&self) {
         let i = &self.0;
+        // Window-level routing mirrors the existing feed shortcuts without
+        // requiring focus on a particular video widget.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = self.weak();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk;
+            if !matches!(key, gdk::Key::r | gdk::Key::R)
+                || modifiers.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let Some(inner) = w.upgrade() else { return glib::Propagation::Proceed };
+            if !inner.mapped.get() || !inner.ctx.active_feed.borrow().as_ref().is_some_and(|f| Rc::ptr_eq(&f.0, &inner)) {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(focus) = gtk::prelude::RootExt::focus(&inner.ctx.window) {
+                if focus.is::<gtk::Text>() || focus.is::<gtk::TextView>() || focus.is::<gtk::Entry>() || focus.is::<gtk::SearchEntry>() {
+                    return glib::Propagation::Proceed;
+                }
+            }
+            if inner.ctx.window.visible_dialog().is_some() { return glib::Propagation::Proceed; }
+            if let Some(page) = FeedView(inner).current_page() { page.toggle_repost(); }
+            glib::Propagation::Stop
+        });
+        i.ctx.window.add_controller(keys.clone());
+        let window = i.ctx.window.downgrade();
+        i.root.connect_destroy(move |_| {
+            if let Some(window) = window.upgrade() { window.remove_controller(&keys); }
+        });
         let w = self.weak();
         i.pager.set_factory(move |idx| {
             let Some(inner) = w.upgrade() else { return gtk::Box::new(gtk::Orientation::Vertical, 0).upcast() };
@@ -429,6 +458,10 @@ pub struct VideoPage {
     save_icon: gtk::Image,
     save_count: gtk::Label,
     save_busy: Cell<bool>,
+    repost_icon: gtk::Image,
+    repost_label: gtk::Label,
+    repost_button: gtk::Button,
+    repost_busy: Cell<bool>,
     comment_count: gtk::Label,
     follow_badge: gtk::Button,
     active: Cell<bool>,
@@ -678,6 +711,11 @@ impl VideoPage {
         let save_btn = rail_button(&save_icon, &save_count, "Favourite (F) · Right-click to manage collections");
         rail.append(&save_btn);
 
+        let repost_icon = icons::image("repost", if item.reposted { YELLOW } else { WHITE }, 30);
+        let repost_label = gtk::Label::new(Some(if item.reposted { "Reposted" } else { "Repost" }));
+        let repost_button = rail_button(&repost_icon, &repost_label, "Repost / remove repost (R)");
+        rail.append(&repost_button);
+
         let share_icon = icons::image("share", WHITE, 32);
         let share_count = gtk::Label::new(Some(&compact(item.stats.shares)));
         let share_btn = rail_button(&share_icon, &share_count, "Share / download (S)");
@@ -720,6 +758,10 @@ impl VideoPage {
             save_icon,
             save_count,
             save_busy: Cell::new(false),
+            repost_icon,
+            repost_label,
+            repost_button,
+            repost_busy: Cell::new(false),
             comment_count,
             follow_badge,
             active: Cell::new(false),
@@ -729,6 +771,31 @@ impl VideoPage {
             tick: RefCell::new(None),
             slide_timer: RefCell::new(None),
             click_timer: RefCell::new(None),
+        });
+
+        // Resolve the same current-user membership check TikTok uses. Do not
+        // interpret somebody else's entry in repostList as our own repost.
+        if !page.item.borrow().repost_user_sec_uids.is_empty() && page.ctx.logged_in() {
+            page.repost_busy.set(true);
+            page.repost_button.set_sensitive(false);
+            let p = page.clone();
+            glib::spawn_future_local(async move {
+                match crate::api_profile::own_user(&p.ctx.bridge).await {
+                    Ok(user) => {
+                        let mut item = p.item.borrow_mut();
+                        item.reposted = item.reposted || item.repost_user_sec_uids.contains(&user.sec_uid);
+                    }
+                    Err(e) => tlog!("repost: could not resolve current user: {e}"),
+                }
+                p.repost_busy.set(false);
+                p.repost_button.set_sensitive(true);
+                p.refresh_counts();
+                p.store();
+            });
+        }
+        let w = Rc::downgrade(&page);
+        page.repost_button.connect_clicked(move |_| {
+            if let Some(p) = w.upgrade() { p.toggle_repost(); }
         });
 
         // ---- behaviour ----
@@ -1053,6 +1120,9 @@ impl VideoPage {
         self.like_count.set_text(&compact(it.stats.likes));
         icons::set(&self.save_icon, "bookmark", if it.saved { YELLOW } else { WHITE });
         self.save_count.set_text(&compact(it.stats.saves));
+        icons::set(&self.repost_icon, "repost", if it.reposted { YELLOW } else { WHITE });
+        self.repost_label.set_text(if it.reposted { "Reposted" } else { "Repost" });
+        self.repost_button.set_tooltip_text(Some(if it.reposted { "Remove repost (R)" } else { "Repost (R)" }));
         self.comment_count.set_text(&compact(it.stats.comments));
         self.follow_badge.set_visible(it.author.relation == 0);
     }
@@ -1066,6 +1136,45 @@ impl VideoPage {
                 *slot = it.clone();
             }
         }
+    }
+
+    pub fn toggle_repost(self: &Rc<Self>) {
+        if self.repost_busy.get() || !self.ctx.require_login() { return; }
+        self.repost_busy.set(true);
+        self.repost_button.set_sensitive(false);
+        let p = self.clone();
+        glib::spawn_future_local(async move {
+            // Recheck membership before mutating, including after a failed
+            // initial identity lookup. Never guess that another user's repost is ours.
+            let result = async {
+                let user = crate::api_profile::own_user(&p.ctx.bridge).await?;
+                if user.sec_uid.is_empty() { return Err("Missing signed-in user ID".into()); }
+                let (id, on) = {
+                    let item = p.item.borrow();
+                    (item.id.clone(), !(item.reposted || item.repost_user_sec_uids.contains(&user.sec_uid)))
+                };
+                crate::api::repost(&p.ctx.bridge, &id, on).await?;
+                let mut item = p.item.borrow_mut();
+                item.reposted = on;
+                item.repost_user_sec_uids.retain(|sec| sec != &user.sec_uid);
+                if on { item.repost_user_sec_uids.push(user.sec_uid); }
+                Ok::<bool, String>(on)
+            }.await;
+            p.repost_busy.set(false);
+            p.repost_button.set_sensitive(true);
+            match result {
+                Ok(on) => {
+                    p.refresh_counts();
+                    p.store();
+                    tlog!("repost: {} {}", if on { "published" } else { "removed" }, p.item.borrow().id);
+                    p.ctx.toast(if on { "Reposted" } else { "Removed repost" });
+                }
+                Err(e) => {
+                    tlog!("repost: change failed: {e}");
+                    p.ctx.toast(&format!("Repost failed: {e}"));
+                }
+            }
+        });
     }
 
     pub fn toggle_like(self: &Rc<Self>) {

@@ -367,26 +367,27 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
     let selected_recipients: Rc<RefCell<Vec<Recipient>>> = Rc::new(RefCell::new(Vec::new()));
 
     // Populate initial list from caches
+    // (TikTok's share-dialog friends, then DM conversations — never the
+    // notification users, who may not be people you can message).
     {
         let mut list = known_recipients.borrow_mut();
-        for cv in crate::dm::cached_conversations() {
+        for f in crate::share_card::cached_friends() {
             list.push(Recipient {
-                id: format!("dm:{}", cv.index),
-                name: cv.name,
-                username: None,
-                avatar: cv.avatar,
-                conversation_index: Some(cv.index),
+                id: format!("user:{}", f.unique_id),
+                name: if f.name.is_empty() { f.unique_id.clone() } else { f.name },
+                username: Some(f.unique_id),
+                avatar: f.avatar,
+                conversation_index: None,
             });
         }
-        for u in crate::inbox::recent_users() {
-            let name = if u.nickname.is_empty() { u.unique_id.clone() } else { u.nickname.clone() };
-            if !list.iter().any(|r| r.name == name) {
+        for cv in crate::dm::cached_conversations() {
+            if !list.iter().any(|r| r.name == cv.name) {
                 list.push(Recipient {
-                    id: format!("user:{}", u.unique_id),
-                    name,
-                    username: Some(u.unique_id),
-                    avatar: u.avatar,
-                    conversation_index: None,
+                    id: format!("dm:{}", cv.index),
+                    name: cv.name,
+                    username: None,
+                    avatar: cv.avatar,
+                    conversation_index: Some(cv.index),
                 });
             }
         }
@@ -526,32 +527,13 @@ pub fn open(ctx: &Rc<Ctx>, item: &Item) {
                     let mut list = known.borrow_mut();
                     for cv in convs {
                         let id = format!("dm:{}", cv.index);
-                        if !list.iter().any(|x| x.id == id) {
+                        if !list.iter().any(|x| x.id == id || x.name == cv.name) {
                             list.push(Recipient {
                                 id,
                                 name: cv.name,
                                 username: None,
                                 avatar: cv.avatar,
                                 conversation_index: Some(cv.index),
-                            });
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if let Ok(users) = crate::inbox::fetch_recent_users(&c).await {
-                if !users.is_empty() {
-                    let mut list = known.borrow_mut();
-                    for u in users {
-                        let id = format!("user:{}", u.unique_id);
-                        let name = if u.nickname.is_empty() { u.unique_id.clone() } else { u.nickname.clone() };
-                        if !list.iter().any(|x| x.name == name) {
-                            list.push(Recipient {
-                                id,
-                                name,
-                                username: Some(u.unique_id),
-                                avatar: u.avatar,
-                                conversation_index: None,
                             });
                             changed = true;
                         }

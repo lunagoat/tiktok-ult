@@ -28,6 +28,7 @@ gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ffmpeg`.
 | Next / previous video | wheel, drag, `↓`/`↑`, `J`/`K`, PgDn/PgUp |
 | Pause | click, `Space` |
 | Like | double-click, `L` |
+| Repost / remove repost | `R` |
 | Favourite / comments / share | `F` / `C` / `S` |
 | Seek | progress bar, `←`/`→` |
 | Mute | `M` |

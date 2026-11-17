@@ -167,7 +167,24 @@ pub async fn send_video_message(
     pause(150).await;
     ctx.bridge.aux(json!({"op": "type", "tab": TAB, "text": share_url})).await?;
     pause(120).await;
+    let typed = exec(ctx, EDITOR_TEXT_JS).await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    if !typed.contains(share_url) {
+        return Err("couldn't type into TikTok's message box".into());
+    }
     ctx.bridge.aux(json!({"op": "key", "tab": TAB, "key": "Enter"})).await?;
+    // Sent once TikTok clears the input box.
+    let mut cleared = false;
+    for _ in 0..15 {
+        pause(200).await;
+        let now = exec(ctx, EDITOR_TEXT_JS).await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        if !now.contains(share_url) {
+            cleared = true;
+            break;
+        }
+    }
+    if !cleared {
+        return Err("TikTok didn't send the message".into());
+    }
 
     if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
         pause(300).await;
@@ -243,6 +260,12 @@ const EDITOR_JS: &str = r#"(() => {
   if (!e) return '';
   const r = e.getBoundingClientRect();
   return JSON.stringify({ x: r.left + Math.min(r.width / 2, 60), y: r.top + r.height / 2 });
+})()"#;
+
+/// Current text of the message input box, as a JSON string.
+const EDITOR_TEXT_JS: &str = r#"(() => {
+  const e = document.querySelector('[data-e2e="dm-new-input-editor"] [contenteditable="true"], [data-e2e="message-input-area"] [contenteditable="true"]');
+  return JSON.stringify(e ? (e.innerText || '') : '');
 })()"#;
 
 fn conversation_rect_js(i: i64) -> String {

@@ -197,3 +197,18 @@ pub async fn collection_items(
     }
     Ok((items, crate::model::s(&v, "cursor"), crate::model::b(&v, "hasMore")))
 }
+
+/// TikTok web chunk 72184 uses this endpoint and the shared cursor list helper.
+pub async fn user_reposts(
+    bridge: &Bridge, sec_uid: &str, cursor: &str,
+) -> Result<(Vec<Item>, String, bool), String> {
+    if sec_uid.is_empty() { return Err("Missing secUid".into()); }
+    let v = bridge.get("/api/repost/item_list/", json!({
+        "secUid": sec_uid, "count": 30, "cursor": cursor, "coverFormat": 2,
+    })).await?;
+    crate::api::check(&v)?;
+    if !v.get("itemList").is_some_and(Value::is_array) {
+        return Err("Reposts are unavailable or private".into());
+    }
+    Ok((Item::list_from(&v, "itemList"), crate::model::s(&v, "cursor"), crate::model::b(&v, "hasMore")))
+}

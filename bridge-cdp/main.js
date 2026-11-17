@@ -358,6 +358,16 @@ async function restart(show, url) {
 // Several named tabs can exist (cmd.tab, default "aux").
 const tabs = new Map();  // name -> { targetId, session }
 
+// Background tabs (visibilityState "hidden") ignore synthesized input, so a
+// tab is brought to the front before clicking/typing in it. The browser runs
+// without a window, so this is invisible to the user.
+let frontTab = null;
+async function toFront(name, aux) {
+  // Not cached: other tabs can take the front without us noticing.
+  await cdp('Page.bringToFront', {}, aux.session).catch(() => {});
+  frontTab = name;
+}
+
 async function auxCommand(id, cmd) {
   const ok = (body) => emit({ type: 'resp', id, status: 200, body: typeof body === 'string' ? body : JSON.stringify(body) });
   const tabName = cmd.tab || 'aux';
@@ -365,6 +375,7 @@ async function auxCommand(id, cmd) {
   try {
     if (cmd.op === 'close') {
       if (aux) { await cdp('Target.closeTarget', { targetId: aux.targetId }, null).catch(() => {}); tabs.delete(tabName); }
+      if (frontTab === tabName) frontTab = null;
       return ok('closed');
     }
     if (cmd.op === 'open') {
@@ -375,6 +386,8 @@ async function auxCommand(id, cmd) {
         tabs.set(tabName, aux);
         await cdp('Page.enable', {}, sessionId);
         await cdp('Network.enable', {}, sessionId);
+        await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId).catch(() => {});
+        frontTab = tabName; // a new target opens in front
       } else if (cmd.url) {
         await cdp('Page.navigate', { url: cmd.url }, aux.session);
       }
@@ -382,6 +395,7 @@ async function auxCommand(id, cmd) {
     }
     if (!aux) throw new Error('aux tab is not open');
     const s = aux.session;
+    if (['click', 'type', 'key'].includes(cmd.op)) await toFront(tabName, aux);
     switch (cmd.op) {
       case 'exec': {
         const v = await pageEval(String(cmd.js), 20000, s);

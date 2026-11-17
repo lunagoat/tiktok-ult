@@ -201,6 +201,9 @@ pub struct Item {
     pub photos: Vec<Photo>,
     pub liked: bool,
     pub saved: bool,
+    pub reposted: bool,
+    /// TikTok web determines own repost state by matching repostList.secUid.
+    pub repost_user_sec_uids: Vec<String>,
     /// Collection this video was opened from; used when moving it.
     pub collection_id: String,
     pub is_ad: bool,
@@ -299,6 +302,10 @@ impl Item {
             photos,
             liked: b(v, "digged"),
             saved: b(v, "collected"),
+            reposted: b(v, "reposted"),
+            repost_user_sec_uids: v.get("repostList").and_then(Value::as_array)
+                .map(|users| users.iter().map(|u| s(u, "secUid")).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default(),
             collection_id: s(v, "collectionId"),
             is_ad: b(v, "isAd"),
             live_room_id,

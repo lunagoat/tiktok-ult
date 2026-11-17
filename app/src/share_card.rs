@@ -18,6 +18,39 @@ use crate::ctx::Ctx;
 
 const TAB: &str = "share";
 
+thread_local! {
+    /// Last friend list read from TikTok's dialog (same for every post).
+    static FRIENDS: std::cell::RefCell<Vec<Friend>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The hidden tab runs one flow at a time.
+    static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Wait (up to ~30 s) for the tab, then hold it until the guard drops.
+async fn lock() -> Option<Busy> {
+    for _ in 0..150 {
+        if !BUSY.with(|b| b.replace(true)) {
+            return Some(Busy);
+        }
+        pause(200).await;
+    }
+    None
+}
+
+struct Busy;
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.with(|b| b.set(false));
+    }
+}
+
+/// Friends from the last `friends()` call, for an instant first paint.
+pub fn cached_friends() -> Vec<Friend> {
+    FRIENDS.with(|f| f.borrow().clone())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Friend {
     pub unique_id: String,
@@ -94,7 +127,7 @@ async fn open_dialog(ctx: &Ctx, share_url: &str) -> Result<(), SendError> {
         .aux(json!({"op": "open", "tab": TAB, "url": share_url}))
         .await
         .map_err(|e| err(format!("could not open TikTok's page: {e}")))?;
-    pause(800).await;
+    pause(400).await;
     // The post's own Share button: the top-most visible one.
     let icon = js(r#"
       if (modal()) return JSON.stringify({open: true});
@@ -109,15 +142,20 @@ async fn open_dialog(ctx: &Ctx, share_url: &str) -> Result<(), SendError> {
             break;
         }
         if v.get("x").is_some() {
+            // Clicks before React hydrates do nothing: keep clicking until
+            // the dialog shows up.
             click(ctx, &v).await.map_err(err)?;
-            for _ in 0..15 {
+            for _ in 0..8 {
                 pause(200).await;
                 if exec(ctx, &js("return JSON.stringify({open: !!modal()});")).await["open"] == true {
                     opened = true;
                     break;
                 }
             }
-            break;
+            if opened {
+                break;
+            }
+            continue;
         }
         pause(300).await;
     }
@@ -133,6 +171,7 @@ async fn close(ctx: &Ctx) {
 
 /// Friends offered by TikTok's Share dialog for this post (read only).
 pub async fn friends(ctx: &Ctx, share_url: &str) -> Result<Vec<Friend>, String> {
+    let _busy = lock().await.ok_or("TikTok's share page is busy")?;
     open_dialog(ctx, share_url).await.map_err(|e| e.msg)?;
     // Walk the virtualised strip, collecting entries as they render.
     let step = js(r#"
@@ -161,6 +200,9 @@ pub async fn friends(ctx: &Ctx, share_url: &str) -> Result<Vec<Friend>, String> 
     exec(ctx, &js("const s = strip(); if (s) s.scrollLeft = 0; return '';")).await;
     close(ctx).await;
     tlog!("share_card: {} friends in TikTok's share dialog", list.len());
+    if !list.is_empty() {
+        FRIENDS.with(|f| *f.borrow_mut() = list.clone());
+    }
     Ok(list)
 }
 
@@ -225,6 +267,9 @@ async fn select(ctx: &Ctx, unique_id: &str, name: &str) -> Result<(), SendError>
 /// one dialog and sent with a single press of TikTok's Send button.
 pub async fn send(ctx: &Ctx, share_url: &str, targets: &[(String, String)], note: Option<&str>) -> Result<(), SendError> {
     tlog!("share_card: sending {share_url} to {} recipient(s)", targets.len());
+    let Some(_busy) = lock().await else {
+        return Err(err("TikTok's share page is busy"));
+    };
     let r = send_inner(ctx, share_url, targets, note).await;
     match &r {
         Ok(()) => tlog!("share_card: sent"),

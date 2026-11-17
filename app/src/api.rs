@@ -224,3 +224,16 @@ pub async fn move_to_collection(b: &Bridge, from: &str, target: &str, item_id: &
     }), Value::Null).await?;
     check_collection_write(&v)
 }
+
+/// Confirmed in TikTok's atom.init.2f5c7840 web bundle: item_id is a POST
+/// query parameter; no request body. Never exercised by automated/live tests.
+pub async fn repost(b: &Bridge, item_id: &str, on: bool) -> Result<(), String> {
+    if item_id.is_empty() { return Err("Missing video ID".into()); }
+    let path = if on { "/tiktok/v1/upvote/publish" } else { "/tiktok/v1/upvote/delete" };
+    let v = b.post(path, json!({"item_id": item_id}), Value::Null).await?;
+    if v.get("status_code").or_else(|| v.get("statusCode"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).is_none() {
+        return Err("TikTok did not confirm the repost change".into());
+    }
+    check(&v)
+}

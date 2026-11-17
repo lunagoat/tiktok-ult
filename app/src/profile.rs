@@ -300,6 +300,11 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
     grid_videos.attach_scroll(&sw);
     tab_stack.add_named(grid_videos.widget(), Some("videos"));
 
+    let grid_reposts = crate::grid::VideoGrid::new(ctx, "Reposts");
+    grid_reposts.attach_scroll(&sw);
+    grid_reposts.set_empty_text("No public reposts available");
+    tab_stack.add_named(grid_reposts.widget(), Some("reposts"));
+
     let grid_liked = crate::grid::VideoGrid::new(ctx, "Liked");
     grid_liked.attach_scroll(&sw);
     tab_stack.add_named(grid_liked.widget(), Some("liked"));
@@ -307,10 +312,8 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
     let grid_fav = if is_me {
         let g = crate::grid::VideoGrid::new(ctx, "Favourites");
         g.attach_scroll(&sw);
-        let favourites = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        favourites.append(&crate::collections::profile_section(ctx));
-        favourites.append(g.widget());
-        tab_stack.add_named(&favourites, Some("favourites"));
+        tab_stack.add_named(g.widget(), Some("favourites"));
+        tab_stack.add_named(&crate::collections::profile_section(ctx), Some("collections"));
         Some(g)
     } else {
         None
@@ -342,19 +345,22 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
     btn_videos.add_css_class("active");
     tabbar.append(&btn_videos);
 
-    let btn_liked = make_tab_button("Liked");
-    tabbar.append(&btn_liked);
-
+    let btn_reposts = make_tab_button("Reposts");
+    tabbar.append(&btn_reposts);
     let mut tab_buttons = vec![
         ("videos".to_string(), btn_videos),
-        ("liked".to_string(), btn_liked),
+        ("reposts".to_string(), btn_reposts),
     ];
-
     if is_me {
-        let btn_fav = make_tab_button("Favourites");
-        tabbar.append(&btn_fav);
-        tab_buttons.push(("favourites".to_string(), btn_fav));
+        for (name, label) in [("favourites", "Favourites"), ("collections", "Collections")] {
+            let button = make_tab_button(label);
+            tabbar.append(&button);
+            tab_buttons.push((name.to_string(), button));
+        }
     }
+    let btn_liked = make_tab_button("Liked");
+    tabbar.append(&btn_liked);
+    tab_buttons.push(("liked".to_string(), btn_liked));
 
     content.append(&tabbar);
     content.append(&tab_stack);
@@ -457,16 +463,54 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
         }
     };
 
+    let make_reposts_loader = {
+        let b = ctx.bridge.clone();
+        let a_state = author_state.clone();
+        let uid = uid.clone();
+        let cursor = Rc::new(RefCell::new(String::from("0")));
+        let exhausted = Rc::new(Cell::new(false));
+        move || -> crate::feed::Loader {
+            let (b, a_state, uid, cursor, exhausted) =
+                (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
+            Rc::new(move || {
+                let (b, a_state, uid, cursor, exhausted) =
+                    (b.clone(), a_state.clone(), uid.clone(), cursor.clone(), exhausted.clone());
+                Box::pin(async move {
+                    if exhausted.get() { return Ok(Vec::new()); }
+                    let mut sec = a_state.borrow().sec_uid.clone();
+                    if sec.is_empty() {
+                        let (fresh, _) = crate::api_profile::profile_header(&b, &uid).await?;
+                        sec = fresh.sec_uid.clone();
+                        *a_state.borrow_mut() = fresh;
+                    }
+                    let current = cursor.borrow().clone();
+                    let result = crate::api_profile::user_reposts(&b, &sec, &current).await;
+                    let (items, next, more) = result.map_err(|e| {
+                        tlog!("profile: repost list failed: {e}");
+                        format!("Could not load reposts: {e}")
+                    })?;
+                    exhausted.set(!more || next.is_empty() || next == current);
+                    *cursor.borrow_mut() = next;
+                    Ok(items)
+                })
+            })
+        }
+    };
+
     // Install initial "Videos" loader
     grid_videos.set_loader(make_videos_loader());
 
     // Lazy tab loading
+    let reposts_loaded = Rc::new(Cell::new(false));
     let liked_loaded = Rc::new(Cell::new(false));
     let fav_loaded = Rc::new(Cell::new(false));
 
     let select_tab: Rc<dyn Fn(&str)> = {
         let tab_stack = tab_stack.clone();
         let all_btns = tab_buttons.clone();
+        let grid_reposts = grid_reposts.clone();
+        let reposts_loaded = reposts_loaded.clone();
+        let make_reposts = make_reposts_loader.clone();
         let grid_liked = grid_liked.clone();
         let grid_fav = grid_fav.clone();
         let liked_loaded = liked_loaded.clone();
@@ -483,7 +527,9 @@ fn build_profile_page(ctx: &Rc<Ctx>, initial_author: &Author, is_me: bool) -> gt
                     b.remove_css_class("active");
                 }
             }
-            if name == "liked" && !liked_loaded.replace(true) {
+            if name == "reposts" && !reposts_loaded.replace(true) {
+                grid_reposts.set_loader(make_reposts());
+            } else if name == "liked" && !liked_loaded.replace(true) {
                 grid_liked.set_loader(make_liked());
             } else if name == "favourites" && !fav_loaded.replace(true) {
                 if let Some(ref gf) = grid_fav {
