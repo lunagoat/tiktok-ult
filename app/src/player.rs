@@ -1,9 +1,15 @@
 //! GStreamer playbin wrapper rendering into a `gdk::Paintable`
 //! (gtk4paintablesink, zero-copy GL when available).
+//!
+//! State changes, seeks and audio-device calls can block for a long time
+//! (network stalls, PulseAudio/PipeWire hiccups). They run in order on a
+//! per-player worker thread so the GTK main loop never waits on them.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gst::prelude::*;
 use gtk::prelude::*;
@@ -29,8 +35,34 @@ pub fn init() {
 type Callback = Rc<dyn Fn()>;
 type ErrorCallback = Rc<dyn Fn(&str)>;
 type AudioCallback = Rc<dyn Fn(f64, bool)>;
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs jobs one at a time, in submission order. Exits once the sender drops.
+fn spawn_worker() -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("ttu-player".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        })
+        .expect("player worker thread");
+    tx
+}
+
+fn kill_child(mut c: std::process::Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+}
 
 struct Inner {
+    jobs: mpsc::Sender<Job>,
+    /// Bumped on the main thread for every (re)load; the worker copies it to
+    /// `gen_applied` once the old pipeline is torn down. Bus messages that
+    /// arrive in between belong to the old media and are ignored.
+    gen_wanted: Cell<u64>,
+    gen_applied: Arc<AtomicU64>,
     playbin: gst::Element,
     audio_sink: gst::Element,
     audio_enabled: Cell<bool>,
@@ -42,7 +74,7 @@ struct Inner {
     want_playing: Cell<bool>,
     looping: Cell<bool>,
     rate: Cell<f64>,
-    rate_pending: Cell<bool>,
+    rate_pending: Arc<AtomicBool>,
     live: Cell<bool>,
     started: Cell<bool>,
     buffering: Cell<bool>,
@@ -147,6 +179,9 @@ impl Player {
         }
 
         let inner = Rc::new(Inner {
+            jobs: spawn_worker(),
+            gen_wanted: Cell::new(0),
+            gen_applied: Arc::new(AtomicU64::new(0)),
             playbin,
             audio_sink,
             audio_enabled: Cell::new(true),
@@ -158,7 +193,7 @@ impl Player {
             want_playing: Cell::new(false),
             looping: Cell::new(true),
             rate: Cell::new(1.0),
-            rate_pending: Cell::new(false),
+            rate_pending: Arc::new(AtomicBool::new(false)),
             live: Cell::new(false),
             started: Cell::new(false),
             buffering: Cell::new(false),
@@ -202,6 +237,10 @@ impl Player {
             return;
         }
         let i = &self.0;
+        let stale = i.gen_applied.load(Ordering::Acquire) != i.gen_wanted.get();
+        if stale && !matches!(msg.view(), MessageView::Application(_)) {
+            return;
+        }
         match msg.view() {
             MessageView::Application(a) if a.structure().is_some_and(|s| s.name() == "ttu-audio-changed") => {
                 if i.audio_enabled.get() {
@@ -212,7 +251,7 @@ impl Player {
                     }
                 }
             }
-            MessageView::AsyncDone(_) if i.rate_pending.get() && !i.live.get() => {
+            MessageView::AsyncDone(_) if i.rate_pending.load(Ordering::Acquire) && !i.live.get() => {
                 // A newly loaded URI cannot accept a rate seek until preroll.
                 self.seek(self.position());
             }
@@ -233,10 +272,8 @@ impl Player {
                 if let Some(url) = url {
                     i.url_idx.set(next);
                     i.buffering.set(false);
-                    let _ = i.playbin.set_state(gst::State::Null);
-                    i.rate_pending.set(i.rate.get() != 1.0);
-                    i.playbin.set_property("uri", &url);
-                    self.apply_state();
+                    i.rate_pending.store(i.rate.get() != 1.0, Ordering::Release);
+                    self.replace_media(Some(url), None, true);
                 } else {
                     let callback = i.on_error.borrow().clone();
                     if let Some(cb) = callback {
@@ -256,17 +293,53 @@ impl Player {
         }
     }
 
-    fn apply_state(&self) {
+    /// Queue `f` on the worker thread (runs after everything queued before it).
+    fn run(&self, f: impl FnOnce(&gst::Element) + Send + 'static) {
+        let pb = self.0.playbin.clone();
+        let _ = self.0.jobs.send(Box::new(move || f(&pb)));
+    }
+
+    fn target_state(&self) -> gst::State {
         // An audio-only slideshow has no video to preroll. With every stream
         // disabled, demuxers can report not-linked; defer it until activation.
-        let st = if !self.0.has_video && !self.0.audio_enabled.get() {
+        if !self.0.has_video && !self.0.audio_enabled.get() {
             gst::State::Null
         } else if self.0.want_playing.get() && !self.0.buffering.get() {
             gst::State::Playing
         } else {
             gst::State::Paused
-        };
-        let _ = self.0.playbin.set_state(st);
+        }
+    }
+
+    fn apply_state(&self) {
+        let st = self.target_state();
+        self.run(move |pb| {
+            let _ = pb.set_state(st);
+        });
+    }
+
+    /// Tear the pipeline down, then (on the worker) reap the old remuxer, set
+    /// the new URI and optionally start it. The old ffmpeg must outlive the
+    /// pipeline reading its pipe, or fdsrc could read a reused descriptor.
+    fn replace_media(&self, uri: Option<String>, old: Option<std::process::Child>, start: bool) {
+        let i = &self.0;
+        let gen = i.gen_wanted.get() + 1;
+        i.gen_wanted.set(gen);
+        let applied = i.gen_applied.clone();
+        let st = start.then(|| self.target_state());
+        self.run(move |pb| {
+            let _ = pb.set_state(gst::State::Null);
+            if let Some(c) = old {
+                kill_child(c);
+            }
+            if let Some(u) = uri {
+                pb.set_property("uri", &u);
+            }
+            applied.store(gen, Ordering::Release);
+            if let Some(st) = st {
+                let _ = pb.set_state(st);
+            }
+        });
     }
 
     pub fn paintable(&self) -> Option<gdk::Paintable> {
@@ -276,27 +349,16 @@ impl Player {
     /// Load candidate URLs (tried in order on error) and preroll paused.
     pub fn load(&self, urls: Vec<String>) {
         let i = &self.0;
-        let _ = i.playbin.set_state(gst::State::Null);
-        self.kill_remux();
         i.live.set(false);
-        i.rate_pending.set(i.rate.get() != 1.0);
+        i.rate_pending.store(i.rate.get() != 1.0, Ordering::Release);
         i.started.set(false);
         i.buffering.set(false);
         i.url_idx.set(0);
-        if let Some(u) = urls.first() {
-            i.playbin.set_property("uri", u);
-        }
+        let first = urls.first().cloned();
+        let start = first.is_some();
         *i.urls.borrow_mut() = urls;
-        if !i.urls.borrow().is_empty() {
-            self.apply_state();
-        }
-    }
-
-    fn kill_remux(&self) {
-        if let Some(mut c) = self.0.remux.borrow_mut().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let old = i.remux.borrow_mut().take();
+        self.replace_media(first, old, start);
     }
 
     /// Play a LIVE stream. TikTok serves HEVC inside FLV, which GStreamer's
@@ -306,8 +368,7 @@ impl Player {
         use std::os::fd::AsRawFd;
         use std::process::{Command, Stdio};
         let i = &self.0;
-        let _ = i.playbin.set_state(gst::State::Null);
-        self.kill_remux();
+        let old = i.remux.borrow_mut().take();
         i.started.set(false);
         i.buffering.set(false);
         i.url_idx.set(0);
@@ -323,13 +384,22 @@ impl Player {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let child = cmd.spawn().map_err(|e| format!("ffmpeg is needed for LIVE: {e}"))?;
-        let fd = child.stdout.as_ref().map(|o| o.as_raw_fd()).ok_or("no ffmpeg pipe")?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.replace_media(None, old, false);
+                return Err(format!("ffmpeg is needed for LIVE: {e}"));
+            }
+        };
+        let Some(fd) = child.stdout.as_ref().map(|o| o.as_raw_fd()) else {
+            self.replace_media(None, old, false);
+            kill_child(child);
+            return Err("no ffmpeg pipe".into());
+        };
         *i.remux.borrow_mut() = Some(child);
         let uri = format!("fd://{fd}");
-        i.playbin.set_property("uri", &uri);
-        *i.urls.borrow_mut() = vec![uri];
-        self.apply_state();
+        *i.urls.borrow_mut() = vec![uri.clone()];
+        self.replace_media(Some(uri), old, true);
         Ok(())
     }
 
@@ -368,12 +438,13 @@ impl Player {
     }
 
     pub fn set_muted(&self, m: bool) {
-        self.0.playbin.set_property("mute", m);
+        self.run(move |pb| pb.set_property("mute", m));
     }
 
     pub fn set_volume(&self, v: f64) {
         if v.is_finite() {
-            self.0.playbin.set_property("volume", v.clamp(0.0, 10.0));
+            let v = v.clamp(0.0, 10.0);
+            self.run(move |pb| pb.set_property("volume", v));
         }
     }
 
@@ -392,37 +463,41 @@ impl Player {
         if i.audio_enabled.replace(enabled) == enabled {
             return;
         }
-        if !enabled {
-            // Close synchronously before the next page can acquire its stream.
-            i.audio_sink.set_locked_state(true);
-            let _ = i.audio_sink.set_state(gst::State::Null);
-        } else {
-            i.audio_sink.set_locked_state(false);
-        }
-        if !i.has_video {
+        let sink = i.audio_sink.clone();
+        let has_video = i.has_video;
+        self.run(move |pb| {
             if !enabled {
-                let _ = i.playbin.set_state(gst::State::Null);
+                // Close the device before anything queued after this runs.
+                sink.set_locked_state(true);
+                let _ = sink.set_state(gst::State::Null);
+            } else {
+                sink.set_locked_state(false);
             }
-            return;
-        }
-        let flags = i.playbin.property_value("flags");
-        let class = glib::FlagsClass::with_type(flags.type_()).expect("play flags");
-        let flags = if enabled {
-            class.set_by_nick(flags, "audio")
-        } else {
-            class.unset_by_nick(flags, "audio")
-        }.expect("audio flag");
-        i.playbin.set_property_from_value("flags", &flags);
+            if !has_video {
+                if !enabled {
+                    let _ = pb.set_state(gst::State::Null);
+                }
+                return;
+            }
+            let flags = pb.property_value("flags");
+            let class = glib::FlagsClass::with_type(flags.type_()).expect("play flags");
+            let flags = if enabled {
+                class.set_by_nick(flags, "audio")
+            } else {
+                class.unset_by_nick(flags, "audio")
+            }.expect("audio flag");
+            pb.set_property_from_value("flags", &flags);
+        });
     }
 
     pub fn set_rate(&self, rate: f64) {
         if !rate.is_finite() || rate <= 0.0 || self.0.live.get() {
             return;
         }
-        if self.0.rate.replace(rate) == rate && !self.0.rate_pending.get() {
+        if self.0.rate.replace(rate) == rate && !self.0.rate_pending.load(Ordering::Acquire) {
             return;
         }
-        self.0.rate_pending.set(true);
+        self.0.rate_pending.store(true, Ordering::Release);
         self.seek(self.position());
     }
 
@@ -451,17 +526,23 @@ impl Player {
         let nanos = ((secs.max(0.0) * 1e9) as u64).min(u64::MAX - 1);
         let t = gst::ClockTime::from_nseconds(nanos);
         if self.0.live.get() { return; }
-        // Clear before sending: the flushing seek itself produces AsyncDone.
-        let pending = self.0.rate_pending.replace(false);
-        if let Err(e) = self.0.playbin.seek(
-            self.0.rate.get(),
-            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-            gst::SeekType::Set, t,
-            gst::SeekType::None, gst::ClockTime::NONE,
-        ) {
-            self.0.rate_pending.set(pending);
-            tlog!("player: seek deferred/failed: {e}");
-        }
+        let rate = self.0.rate.get();
+        let flag = self.0.rate_pending.clone();
+        self.run(move |pb| {
+            // Clear before sending: the flushing seek itself produces AsyncDone.
+            let pending = flag.swap(false, Ordering::AcqRel);
+            if let Err(e) = pb.seek(
+                rate,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::SeekType::Set, t,
+                gst::SeekType::None, gst::ClockTime::NONE,
+            ) {
+                if pending {
+                    flag.store(true, Ordering::Release);
+                }
+                tlog!("player: seek deferred/failed: {e}");
+            }
+        });
     }
 
     pub fn on_first_frame(&self, f: impl Fn() + 'static) {
@@ -481,18 +562,22 @@ impl Player {
     pub fn stop(&self) {
         self.0.want_playing.set(false);
         self.0.urls.borrow_mut().clear();
-        let _ = self.0.playbin.set_state(gst::State::Null);
-        self.kill_remux();
+        let old = self.0.remux.borrow_mut().take();
+        self.replace_media(None, old, false);
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let _ = self.playbin.set_state(gst::State::Null);
-        if let Some(mut c) = self.remux.borrow_mut().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        // Finish on the worker; it exits once `jobs` drops after this.
+        let pb = self.playbin.clone();
+        let old = self.remux.borrow_mut().take();
+        let _ = self.jobs.send(Box::new(move || {
+            let _ = pb.set_state(gst::State::Null);
+            if let Some(c) = old {
+                kill_child(c);
+            }
+        }));
     }
 }
 
@@ -550,7 +635,7 @@ mod speed_tests {
             player.pause();
             player.0.playbin.state(gst::ClockTime::from_seconds(2)).0.unwrap();
             player.seek(1.5);
-            pump_until(&context, || (player.position() - 1.5).abs() < 0.05 && !player.0.rate_pending.get());
+            pump_until(&context, || (player.position() - 1.5).abs() < 0.05 && !player.0.rate_pending.load(Ordering::Acquire));
             assert_eq!(tempo.property::<f64>("rate"), 0.75);
             let loops = Rc::new(Cell::new(0));
             let count = loops.clone();
@@ -560,7 +645,7 @@ mod speed_tests {
             pump_until(&context, || loops.get() > 0 && player.position() < 0.8);
             assert_eq!(tempo.property::<f64>("rate"), 0.75);
             player.load(vec![uri]);
-            pump_until(&context, || player.position() > 0.1 && tempo.property::<f64>("rate") == 0.75 && !player.0.rate_pending.get());
+            pump_until(&context, || player.position() > 0.1 && tempo.property::<f64>("rate") == 0.75 && !player.0.rate_pending.load(Ordering::Acquire));
             player.stop();
             std::fs::remove_file(path).unwrap();
         }).unwrap();

@@ -470,6 +470,7 @@ pub struct VideoPage {
     suppress_hold_click: Cell<bool>,
     like_icon: gtk::Image,
     like_count: gtk::Label,
+    like_busy: Cell<bool>,
     save_icon: gtk::Image,
     save_count: gtk::Label,
     save_busy: Cell<bool>,
@@ -786,6 +787,7 @@ impl VideoPage {
             suppress_hold_click: Cell::new(false),
             like_icon,
             like_count,
+            like_busy: Cell::new(false),
             save_icon,
             save_count,
             save_busy: Cell::new(false),
@@ -1319,31 +1321,38 @@ impl VideoPage {
     }
 
     pub fn toggle_like(self: &Rc<Self>) {
-        if !self.ctx.require_login() {
+        if self.like_busy.get() || !self.ctx.require_login() {
             return;
         }
-        let (id, on) = {
+        self.like_busy.set(true);
+        let (id, url, on) = {
             let mut it = self.item.borrow_mut();
             it.liked = !it.liked;
             it.stats.likes += if it.liked { 1 } else { -1 };
-            (it.id.clone(), it.liked)
+            let url = if it.author.unique_id.is_empty() || it.id.is_empty() {
+                String::new()
+            } else {
+                it.share_url()
+            };
+            (it.id.clone(), url, it.liked)
         };
         self.refresh_counts();
         self.store();
         let w = Rc::downgrade(self);
         let bridge = self.ctx.bridge.clone();
         glib::spawn_future_local(async move {
-            if let Err(e) = crate::api::like(&bridge, &id, on).await {
-                if let Some(p) = w.upgrade() {
-                    {
-                        let mut it = p.item.borrow_mut();
-                        it.liked = !on;
-                        it.stats.likes += if on { -1 } else { 1 };
-                    }
-                    p.refresh_counts();
-                    p.store();
-                    p.ctx.toast(&format!("Like failed: {e}"));
+            let r = crate::api::like(&bridge, &id, &url, on).await;
+            let Some(p) = w.upgrade() else { return };
+            p.like_busy.set(false);
+            if let Err(e) = r {
+                {
+                    let mut it = p.item.borrow_mut();
+                    it.liked = !on;
+                    it.stats.likes += if on { -1 } else { 1 };
                 }
+                p.refresh_counts();
+                p.store();
+                p.ctx.toast(&format!("Like failed: {e}"));
             }
         });
     }

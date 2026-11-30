@@ -64,13 +64,14 @@ let quitting = false;
 let generation = 0;
 let pauseTimer = null;
 
-// Learned from the page's own requests, seen through DevTools.
+// Learned from the page's own requests, seen through DevTools. Volatile or
+// endpoint-sensitive fields (screen dimensions, login flags, device_platform)
+// are always read live or chosen per endpoint in callScript.
 const COMMON_KEYS = [
   'WebIdLastTime', 'aid', 'app_language', 'app_name', 'browser_language', 'browser_name',
   'browser_online', 'browser_platform', 'browser_version', 'channel', 'cookie_enabled',
-  'data_collection_enabled', 'device_id', 'device_platform', 'focus_state', 'history_len',
-  'is_fullscreen', 'is_page_visible', 'language', 'odinId', 'os', 'priority_region', 'referer',
-  'region', 'screen_height', 'screen_width', 'tz_name', 'user_is_login', 'webcast_language',
+  'device_id', 'language', 'odinId', 'os', 'priority_region', 'referer', 'region',
+  'tz_name', 'webcast_language',
 ];
 let learned = {};
 let learnedCsrf = '';
@@ -127,29 +128,50 @@ async function cookieState() {
 
 const CTX = `(() => { try { return JSON.parse(document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__').textContent).__DEFAULT_SCOPE__['webapp.app-context'] || {}; } catch (e) { return {}; } })()`;
 
-const readyScript = `(() => { const ctx = ${CTX}; return JSON.stringify({ url: location.href, user: ctx.user || null, region: ctx.region || null }); })()`;
+const readyScript = `(() => { const ctx = ${CTX}; return JSON.stringify({ url: location.href, user: ctx.user || null, region: ctx.region || null, zti: !!window._FETCH_SDK_INIT_ZTI }); })()`;
 
 function callScript(req) {
   return `(async () => {
     const req = ${JSON.stringify(req)}, learned = ${JSON.stringify(learned)}, learnedCsrf = ${JSON.stringify(learnedCsrf)};
     const ctx = ${CTX};
     const lang = ctx.language || navigator.language || 'en';
+    const loggedIn = !!ctx.user;
+    const isWebcast = (req.base || '').includes('webcast') || (req.path || '').startsWith('/webcast/');
+    const guestMode = (() => { try { return localStorage.getItem('guest-mode-flag') === '1'; } catch (e) { return false; } })();
+    const rootReferer = (() => { try { return sessionStorage.getItem('webapp-session-referer') || document.referrer || ''; } catch (e) { return document.referrer || ''; } })();
+    const verifyFp = (document.cookie.match(/s_v_web_id=(\\w+)/) || '')[1] || '';
     const common = req.raw ? {} : Object.assign({
       WebIdLastTime: String(ctx.webIdCreatedTime || Math.floor(Date.now() / 1000)),
       aid: '1988', app_language: lang, app_name: 'tiktok_web',
-      browser_language: navigator.language, browser_name: 'Mozilla', browser_online: 'true',
-      browser_platform: navigator.platform, browser_version: navigator.userAgent.replace(/^Mozilla\\//, ''),
-      channel: 'tiktok_web', cookie_enabled: 'true', data_collection_enabled: 'true',
-      device_id: String(ctx.wid || ''), device_platform: 'web_pc', focus_state: 'true',
-      history_len: '3', is_fullscreen: 'false', is_page_visible: 'true', language: lang,
-      odinId: String(ctx.odinId || ''), os: 'linux', priority_region: '', referer: '',
-      region: ctx.region || 'US', screen_height: String(screen.height), screen_width: String(screen.width),
+      browser_language: navigator.language, browser_name: navigator.appCodeName || 'Mozilla',
+      browser_online: String(navigator.onLine),
+      browser_platform: navigator.platform,
+      browser_version: navigator.appVersion || navigator.userAgent.replace(/^Mozilla\\//, ''),
+      channel: 'tiktok_web', cookie_enabled: String(navigator.cookieEnabled),
+      device_id: String(ctx.wid || ''),
+      focus_state: 'true',
+      history_len: String(Math.max(1, history.length || 1)),
+      is_fullscreen: 'false', is_page_visible: 'true', language: lang,
+      odinId: String(ctx.odinId || ''), os: 'linux',
+      priority_region: (ctx.user && ctx.user.region) || '',
+      referer: document.referrer || '',
+      root_referer: rootReferer,
+      region: ctx.region || 'US',
       tz_name: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      user_is_login: ctx.user ? 'true' : 'false', webcast_language: lang, from_page: 'fyp',
-    }, learned);
+      webcast_language: lang,
+    }, learned, {
+      data_collection_enabled: (loggedIn || guestMode) ? 'true' : 'false',
+      // Use 'web' on www endpoints (edge WAF drops /api/comment/list/ with web_pc),
+      // while /webcast/* requires 'web_pc'.
+      device_platform: isWebcast ? 'web_pc' : 'web',
+      screen_height: String(screen.height || 900),
+      screen_width: String(screen.width || 1280),
+      user_is_login: loggedIn ? 'true' : 'false',
+    });
+    if (!req.raw && verifyFp && !common.verifyFp) common.verifyFp = verifyFp;
     const qs = new URLSearchParams(common);
     for (const [k, v] of Object.entries(req.params || {})) qs.set(k, String(v));
-    for (const k of ['X-Bogus', 'X-Gnarly', '_signature', 'msToken']) qs.delete(k);
+    for (const k of ['X-Bogus', 'X-Gnarly', 'X-Dynosaur', '_signature', 'msToken']) qs.delete(k);
     const q = qs.toString();
     const url = (req.base || 'https://www.tiktok.com') + req.path + (q ? '?' + q : '');
     const init = { method: req.method || 'GET', credentials: 'include', headers: Object.assign({}, req.headers || {}) };
@@ -160,6 +182,8 @@ function callScript(req) {
     }
     if (req.body != null) {
       init.body = typeof req.body === 'string' ? req.body : new URLSearchParams(req.body).toString();
+    } else if (init.method !== 'GET') {
+      init.body = '';
     }
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 24000);
@@ -197,38 +221,180 @@ const universalScript = `(() => { const el = document.getElementById('__UNIVERSA
 // The hidden page is only a session host; keep its own feed from playing.
 const pauseScript = `document.querySelectorAll('video,audio').forEach((m) => { try { if (!m.paused) m.pause(); } catch (e) {} })`;
 
+/// Run a script that resolves to JSON {status, body|error}.
+async function evalJson(script) {
+  try {
+    const out = await pageEval(script);
+    let o = null;
+    try { o = JSON.parse(out); } catch (e) {}
+    if (!o) return { status: 0, error: 'no result from page' };
+    return o;
+  } catch (e) {
+    return { status: 0, error: e.message };
+  }
+}
+
 /// Run a script that resolves to JSON {status, body|error} and report it.
 function answer(id, script) {
-  pageEval(script)
-    .then((out) => {
-      let o = null;
-      try { o = JSON.parse(out); } catch (e) {}
-      if (!o) return emit({ type: 'resp', id, status: 0, error: 'no result from page' });
-      if (o.error) emit({ type: 'resp', id, status: 0, error: o.error });
-      else emit({ type: 'resp', id, status: o.status, body: o.body });
-    })
-    .catch((e) => emit({ type: 'resp', id, status: 0, error: e.message }));
+  evalJson(script).then((o) => {
+    if (o.error) emit({ type: 'resp', id, status: 0, error: o.error });
+    else emit({ type: 'resp', id, status: o.status, body: o.body });
+  });
+}
+
+// Tracks boundary IDs for /api/creator/item_list/ fallback pagination so page
+// boundaries never duplicate or drop items.
+const creatorCursors = new Map(); // `${secUid}:${cursor}` -> { itemId, ids: Set<string> }
+
+function rememberCreatorCursor(key, value) {
+  creatorCursors.set(key, value);
+  if (creatorCursors.size > 200) {
+    const oldest = creatorCursors.keys().next().value;
+    if (oldest !== undefined) creatorCursors.delete(oldest);
+  }
+}
+
+/// Fallback for /api/post/item_list/ when TikTok's edge drops it with an empty
+/// HTTP 200 (tt_orcas_res: 1). /api/creator/item_list/ returns the same item
+/// objects and paginates backward by millisecond createTime with max count=15.
+async function fetchCreatorItemList(cmd) {
+  const secUid = String(cmd.params.secUid || '');
+  const reqCursor = String(cmd.params.cursor || '0');
+  const count = String(Math.min(Math.max(1, Number(cmd.params.count) || 15), 15));
+  const prev = creatorCursors.get(`${secUid}:${reqCursor}`) || null;
+
+  const callCreator = (cursor, itemID) => evalJson(callScript(Object.assign({}, cmd, {
+    path: '/api/creator/item_list/',
+    params: { secUid, count, cursor, type: '1', itemID },
+  })));
+
+  let out = await callCreator(reqCursor, prev ? prev.itemId : '0');
+  if (out.error || out.status !== 200 || !out.body) return out;
+
+  let j;
+  try { j = JSON.parse(out.body); } catch (e) { return out; }
+
+  let rawItems = Array.isArray(j.itemList) ? j.itemList : [];
+  let filtered = prev ? rawItems.filter((x) => !prev.ids.has(String(x && x.id))) : rawItems;
+
+  // If every returned item overlapped the previous page boundary, step back 1s
+  // so pagination never stalls.
+  if (filtered.length === 0 && rawItems.length > 0 && j.hasMorePrevious) {
+    const lastCt = Number(rawItems[rawItems.length - 1].createTime || 0);
+    if (lastCt > 1) {
+      const retry = await callCreator(String((lastCt - 1) * 1000), '0');
+      if (!retry.error && retry.status === 200 && retry.body) {
+        try {
+          const rj = JSON.parse(retry.body);
+          j = rj;
+          rawItems = Array.isArray(j.itemList) ? j.itemList : [];
+          filtered = prev ? rawItems.filter((x) => !prev.ids.has(String(x && x.id))) : rawItems;
+        } catch (e) {}
+      }
+    }
+  }
+
+  const lastRaw = rawItems.length ? rawItems[rawItems.length - 1] : null;
+  const lastCt = lastRaw ? Number(lastRaw.createTime || 0) : 0;
+  const nextCursor = lastCt > 0 ? String(lastCt * 1000) : '0';
+  j.itemList = filtered;
+  j.cursor = nextCursor;
+  j.hasMore = Boolean(j.hasMorePrevious) && nextCursor !== '0' && filtered.length > 0;
+
+  if (j.hasMore) {
+    rememberCreatorCursor(`${secUid}:${nextCursor}`, {
+      itemId: String((lastRaw && lastRaw.id) || '0'),
+      ids: new Set(rawItems.map((x) => String(x && x.id))),
+    });
+  }
+  return { status: 200, body: JSON.stringify(j) };
+}
+
+function answerCall(id, cmd) {
+  const isPostList = cmd.path === '/api/post/item_list/' &&
+    (!cmd.method || cmd.method === 'GET') &&
+    cmd.params && cmd.params.secUid;
+  if (!isPostList) return answer(id, callScript(cmd));
+
+  (async () => {
+    const secUid = String(cmd.params.secUid);
+    const reqCursor = String(cmd.params.cursor || '0');
+    let out;
+    if (creatorCursors.has(`${secUid}:${reqCursor}`)) {
+      out = await fetchCreatorItemList(cmd);
+    } else {
+      out = await evalJson(callScript(cmd));
+      if (!out.error && out.status === 200 && (!out.body || !out.body.trim())) {
+        log('/api/post/item_list/ returned empty 200; falling back to /api/creator/item_list/');
+        out = await fetchCreatorItemList(cmd);
+      }
+    }
+    if (out.error) emit({ type: 'resp', id, status: 0, error: out.error });
+    else emit({ type: 'resp', id, status: out.status, body: out.body });
+  })();
 }
 
 // --------------------------------------------------------------- browser
 
-// Debug aid: the last few write requests the pages made (URL, headers, body),
-// as seen by DevTools. Read with the "netlog" command.
+// Debug aid: the last few write requests the pages made (URL, headers, body,
+// and response metadata/status), as seen by DevTools. Read with "netlog".
 const netlog = [];
+const netlogByKey = new Map();
+let netlogSeq = 0;
+const CAPTURE_RESP_RE = /\/api\/(commit\/item\/digg|item\/collect|commit\/follow\/user|comment\/publish|comment\/digg)|\/tiktok\/v1\/upvote\//;
 function logWrite(msg) {
+  const p = msg.params || {};
+  const key = (msg.sessionId || '') + ':' + p.requestId;
   if (msg.method === 'Network.requestWillBeSent') {
-    const r = msg.params.request;
+    const r = p.request;
     if (r.method === 'GET' || !/tiktok\.com/.test(r.url)) return;
-    netlog.push({ id: msg.params.requestId, method: r.method, url: r.url, headers: r.headers, body: r.postData || null });
-    if (netlog.length > 40) netlog.shift();
+    const entry = {
+      seq: ++netlogSeq, id: p.requestId, sessionId: msg.sessionId || null,
+      method: r.method, url: r.url, headers: r.headers, body: r.postData || null,
+      status: 0, len: null, orcas: null, resp: null,
+    };
+    netlog.push(entry);
+    netlogByKey.set(key, entry);
+    if (netlog.length > 40) {
+      const old = netlog.shift();
+      netlogByKey.delete((old.sessionId || '') + ':' + old.id);
+    }
   } else if (msg.method === 'Network.requestWillBeSentExtraInfo') {
-    const e = netlog.find((x) => x.id === msg.params.requestId);
-    if (e) e.headers = Object.assign({}, e.headers, msg.params.headers);
+    const e = netlog.find((x) => x.id === p.requestId && (!msg.sessionId || x.sessionId === msg.sessionId));
+    if (e) e.headers = Object.assign({}, e.headers, p.headers);
+  } else if (msg.method === 'Network.responseReceived') {
+    const e = netlogByKey.get(key);
+    if (e) {
+      const resp = p.response || {};
+      const h = resp.headers || {};
+      e.status = resp.status || 0;
+      e.orcas = h['tt_orcas_res'] || h['Tt_Orcas_Res'] || null;
+      const cl = h['content-length'] ?? h['Content-Length'];
+      if (cl !== undefined) e.len = Number(cl);
+    }
+  } else if (msg.method === 'Network.loadingFinished') {
+    const e = netlogByKey.get(key);
+    if (e) {
+      if (e.len === null && p.encodedDataLength !== undefined) e.len = p.encodedDataLength;
+      if (CAPTURE_RESP_RE.test(e.url)) {
+        cdp('Network.getResponseBody', { requestId: e.id }, e.sessionId)
+          .then((r) => {
+            if (r && typeof r.body === 'string') {
+              e.resp = r.body.slice(0, 512);
+              e.len = r.body.length;
+            }
+          })
+          .catch(() => {});
+      }
+    }
   }
 }
 
 function onEvent(msg) {
-  if (msg.method && msg.method.startsWith('Network.requestWillBeSent')) logWrite(msg);
+  if (msg.method && (msg.method.startsWith('Network.requestWillBeSent') ||
+      msg.method === 'Network.responseReceived' || msg.method === 'Network.loadingFinished')) {
+    logWrite(msg);
+  }
   if (msg.sessionId !== session) return;
   switch (msg.method) {
     case 'Network.requestWillBeSent':
@@ -242,14 +408,34 @@ function onEvent(msg) {
         const gen = generation;
         const s = await cookieState();
         await sleep(400);
-        if (gen !== generation) return;
-        let info = {};
-        try { info = JSON.parse(await pageEval(readyScript, 8000)); } catch (e) {}
-        emit({ type: 'page', finished: true, url: info.url || '', loggedIn: s.loggedIn });
-        emit({ type: 'ready', url: info.url || '', user: info.user || null, region: info.region || null, signer: true });
+        // Wait for TikTok's TicketGuard (ZTI) SDK before signalling ready so early
+        // requests carry valid security headers.
+        for (let i = 0; i < 18 && gen === generation; i++) {
+          let info = {};
+          try { info = JSON.parse(await pageEval(readyScript, 5000)); } catch (e) {}
+          const onTiktok = typeof info.url === 'string' && /^https:\/\/[^/]*tiktok\.com\//.test(info.url);
+          if (!onTiktok || info.zti || i === 17) {
+            if (gen !== generation) return;
+            emit({ type: 'page', finished: true, url: info.url || '', loggedIn: s.loggedIn });
+            emit({ type: 'ready', url: info.url || '', user: info.user || null, region: info.region || null, signer: true });
+            return;
+          }
+          await sleep(300);
+        }
       })();
       break;
   }
+}
+
+/// Enable Page/Network and set realistic desktop screen dimensions + focus on a tab.
+/// Without Emulation.setDeviceMetricsOverride, --ozone-platform=headless reports 1x1 screen size.
+async function setupTab(sess) {
+  await cdp('Page.enable', {}, sess);
+  await cdp('Network.enable', {}, sess);
+  await cdp('Emulation.setDeviceMetricsOverride', {
+    width: 1280, height: 900, deviceScaleFactor: 1, mobile: false, screenWidth: 1280, screenHeight: 900,
+  }, sess).catch(() => {});
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }, sess).catch(() => {});
 }
 
 async function startBrowser(show, url) {
@@ -321,8 +507,7 @@ async function startBrowser(show, url) {
   }
   if (!target) throw new Error('no page target');
   session = (await cdp('Target.attachToTarget', { targetId: target.targetId, flatten: true }, null)).sessionId;
-  await cdp('Page.enable');
-  await cdp('Network.enable');
+  await setupTab(session);
   await cdp('Page.navigate', { url: url || HOME });
   clearInterval(pauseTimer);
   pauseTimer = setInterval(() => { if (!visible && session) pageEval(pauseScript, 3000).catch(() => {}); }, 4000);
@@ -331,6 +516,9 @@ async function startBrowser(show, url) {
 async function stopBrowser() {
   generation++;
   clearInterval(pauseTimer);
+  learned = {}; learnedCsrf = '';
+  netlogByKey.clear();
+  creatorCursors.clear();
   const c = child;
   child = null;
   if (ws) {
@@ -381,9 +569,7 @@ async function auxCommand(id, cmd) {
         const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true }, null);
         aux = { targetId, session: sessionId };
         tabs.set(tabName, aux);
-        await cdp('Page.enable', {}, sessionId);
-        await cdp('Network.enable', {}, sessionId);
-        await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId).catch(() => {});
+        await setupTab(sessionId);
       } else if (cmd.url) {
         await cdp('Page.navigate', { url: cmd.url }, aux.session);
       }
@@ -443,7 +629,7 @@ async function handle(cmd) {
   }
   switch (cmd.cmd) {
     case 'call':
-      answer(id, callScript(cmd));
+      answerCall(id, cmd);
       break;
     case 'pagedata':
       answer(id, pageDataScript(cmd.path || '/'));
@@ -480,6 +666,8 @@ async function handle(cmd) {
       pendingUrl = null;
       if (visible) break;
       learned = {}; learnedCsrf = '';
+      netlog.length = 0; netlogByKey.clear();
+      creatorCursors.clear();
       try {
         await cdp('Network.clearBrowserCookies');
         await Promise.race([cdp('Storage.clearDataForOrigin', { origin: 'https://www.tiktok.com', storageTypes: 'all' }), sleep(3000)]);
@@ -498,7 +686,7 @@ async function handle(cmd) {
           if (/^cookie$/i.test(k)) continue;
           h[k] = String(v).length > 80 ? String(v).slice(0, 40) + '…(' + String(v).length + ')' : v;
         }
-        return { method: x.method, url: x.url, headers: h, body: x.body };
+        return { seq: x.seq, method: x.method, url: x.url, headers: h, body: x.body, status: x.status, len: x.len, orcas: x.orcas, resp: x.resp };
       });
       emit({ type: 'resp', id, status: 200, body: JSON.stringify(out) });
       break;

@@ -22,16 +22,13 @@
     }, 3000);
   } catch (e) {}
 
-  const SIGN_PARAMS = ['X-Bogus', 'X-Gnarly', '_signature', 'msToken'];
+  const SIGN_PARAMS = ['X-Bogus', 'X-Gnarly', 'X-Dynosaur', '_signature', 'msToken'];
   // Parameters that belong to one endpoint, never to the shared template.
   const COMMON_KEYS = [
     'WebIdLastTime', 'aid', 'app_language', 'app_name', 'browser_language',
     'browser_name', 'browser_online', 'browser_platform', 'browser_version',
-    'channel', 'cookie_enabled', 'data_collection_enabled', 'device_id',
-    'device_platform', 'focus_state', 'from_page', 'history_len',
-    'is_fullscreen', 'is_page_visible', 'language', 'odinId', 'os',
-    'priority_region', 'referer', 'region', 'screen_height', 'screen_width',
-    'tz_name', 'user_is_login', 'webcast_language',
+    'channel', 'cookie_enabled', 'device_id', 'language', 'odinId', 'os',
+    'priority_region', 'referer', 'region', 'tz_name', 'webcast_language',
   ];
 
   const state = { tmpl: null };
@@ -79,11 +76,9 @@
       browser_version: navigator.userAgent.replace(/^Mozilla\//, ''),
       channel: 'tiktok_web',
       cookie_enabled: 'true',
-      data_collection_enabled: 'true',
       device_id: String(ctx.wid || ''),
       device_platform: 'web_pc',
       focus_state: 'true',
-      from_page: 'fyp',
       history_len: '3',
       is_fullscreen: 'false',
       is_page_visible: 'true',
@@ -178,7 +173,13 @@
 
   const call = async (id, req) => {
     try {
-      const common = req.raw ? {} : Object.assign({}, state.tmpl || fallbackTemplate());
+      const isWebcast = (req.base || '').includes('webcast') || (req.path || '').startsWith('/webcast/');
+      const common = req.raw ? {} : Object.assign({}, state.tmpl || fallbackTemplate(), {
+        data_collection_enabled: (state.tmpl && state.tmpl.user_is_login === 'true') || (document.cookie.includes('sessionid=')) ? 'true' : 'false',
+        device_platform: isWebcast ? 'web_pc' : 'web',
+        screen_height: String(screen.height),
+        screen_width: String(screen.width),
+      });
       const qs = new URLSearchParams(common);
       for (const [k, v] of Object.entries(req.params || {})) qs.set(k, String(v));
       for (const k of SIGN_PARAMS) qs.delete(k);
@@ -209,6 +210,8 @@
           init.body = new URLSearchParams(req.body).toString();
           if (!init.headers['content-type']) init.headers['content-type'] = 'application/x-www-form-urlencoded';
         }
+      } else if (init.method !== 'GET') {
+        init.body = '';
       }
       // window.fetch here is whatever the page installed on top of ours,
       // i.e. the signing wrapper.

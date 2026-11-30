@@ -50,7 +50,7 @@ async fn handle(bridge: &Bridge, line: &str) -> Value {
                     let user = crate::model::Author { unique_id: text("unique_id"), id: text("id"), sec_uid: text("sec_uid"), ..Default::default() };
                     crate::api::follow(bridge, &user, on).await
                 }
-                "like" => crate::api::like(bridge, &text("id"), on).await,
+                "like" => crate::api::like(bridge, &text("id"), &text("url"), on).await,
                 _ => crate::api::save(bridge, &text("id"), &text("sec_uid"), on).await,
             };
             r.map(|()| json!("done"))
