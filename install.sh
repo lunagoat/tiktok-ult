@@ -39,10 +39,11 @@ if [ -z "$SRC_DIR" ]; then
 fi
 
 cd "$SRC_DIR"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 cargo build --release
 
-install -Dm755 target/release/tiktok-ult "$HOME/.local/bin/tiktok-ult"
-install -Dm755 target/release/ttu-bridge "$HOME/.local/lib/tiktok-ult/ttu-bridge"
+install -Dm755 "$TARGET_DIR/release/tiktok-ult" "$HOME/.local/bin/tiktok-ult"
+install -Dm755 "$TARGET_DIR/release/ttu-bridge" "$HOME/.local/lib/tiktok-ult/ttu-bridge"
 
 # Chromium-engine bridge (used when `electron` is installed).
 for f in main.js preload.js package.json; do
