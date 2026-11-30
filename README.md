@@ -9,10 +9,20 @@ A native, phone-style TikTok client for Linux, written in Rust.
   working when TikTok changes its request signing. Its window only appears for
   logging in (and for direct messages, which use TikTok's web chat).
 
-## Build and run
+## Install
 
-    cargo run --release -p tiktok-ult      # needs target/release/ttu-bridge: cargo build --release first
-    ./install.sh                           # installs ~/.local/bin/tiktok-ult + a launcher
+One-line install (works in `bash`, `zsh`, and `fish`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lunagoat/tiktok-ult/master/install.sh | sh
+```
+
+Or from a local checkout:
+
+```sh
+./install.sh                           # builds and installs ~/.local/bin/tiktok-ult + a launcher
+cargo run --release -p tiktok-ult      # needs target/release/ttu-bridge: cargo build --release first
+```
 
 Run from a terminal, `tiktok-ult` detaches and gives the prompt back
 (`TTU_FOREGROUND=1` keeps it attached).

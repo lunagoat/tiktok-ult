@@ -1,14 +1,44 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 # Build release binaries and install tiktok-ult for the current user.
-set -euo pipefail
+# One-line install (works in bash, zsh, and fish):
+#   curl -fsSL https://raw.githubusercontent.com/lunagoat/tiktok-ult/master/install.sh | sh
+set -eu
 
-cd "$(dirname "$0")"
+REPO_URL="${TTU_REPO:-https://github.com/lunagoat/tiktok-ult.git}"
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "error: cargo not found. Install Rust (https://rustup.rs) and try again." >&2
   exit 1
 fi
 
+TMP_DIR=""
+cleanup() {
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+SRC_DIR=""
+if [ -f "$0" ]; then
+  CANDIDATE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+  if [ -f "$CANDIDATE/Cargo.toml" ] && [ -d "$CANDIDATE/bridge-cdp" ]; then
+    SRC_DIR="$CANDIDATE"
+  fi
+fi
+
+if [ -z "$SRC_DIR" ]; then
+  if ! command -v git >/dev/null 2>&1; then
+    echo "error: git not found. Install git and try again." >&2
+    exit 1
+  fi
+  TMP_DIR="$(mktemp -d)"
+  echo "Cloning tiktok-ult..."
+  git clone --depth 1 "$REPO_URL" "$TMP_DIR"
+  SRC_DIR="$TMP_DIR"
+fi
+
+cd "$SRC_DIR"
 cargo build --release
 
 install -Dm755 target/release/tiktok-ult "$HOME/.local/bin/tiktok-ult"
